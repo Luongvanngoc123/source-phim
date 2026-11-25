@@ -11,6 +11,9 @@ services:
       - WEB_ROOT=/app/web
       - DATA_DIR=/data
       - AVS_PARENT_HOST=animevietsub.zone
+      - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:-}
+      - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
+      - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:-}
     ports:
       - "127.0.0.1:8095:8095"
       - "172.18.0.1:8095:8095"

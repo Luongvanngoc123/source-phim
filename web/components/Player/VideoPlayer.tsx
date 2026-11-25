@@ -42,7 +42,7 @@ export interface VideoPlayerProps {
   title: string;
   poster?: string;
   startAt?: number;
-  onProgress?: (position: number, duration: number, urgent?: boolean) => void;
+  onProgress?: (position: number, duration: number, urgent?: boolean, playing?: boolean) => void;
   onEnded?: () => void;
   onNext?: () => void;
   nextLabel?: string;
@@ -245,10 +245,12 @@ export default function VideoPlayer({
       if (!reportEnabled || !resumeApplied || !video || !Number.isFinite(video.currentTime)) {
         return;
       }
+      const playing = !video.paused && !video.ended;
       callbackRef.current.onProgress?.(
         video.currentTime,
         Number.isFinite(video.duration) ? video.duration : 0,
         urgent,
+        playing,
       );
     };
     const setFatalError = (next: PlaybackError) => {
@@ -348,6 +350,7 @@ export default function VideoPlayer({
     const onPlaying = () => {
       reportEnabled = true;
       setState("ready");
+      reportProgress(true);
     };
     // Dragging the progress bar seeks many times a second, so a seek is not sent to the
     // server at once: the browser copy is exact straight away and the next pause, page hide

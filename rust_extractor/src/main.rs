@@ -1484,6 +1484,7 @@ fn handle_client(
                 "cached_images": i_count,
                 "web_root": web_root.is_some(),
                 "account_store_open": account_state.store.as_ref().is_some_and(|store| store.is_open()),
+                "discord_oauth_enabled": accounts::discord_oauth_enabled(),
                 "endpoints": [
                     "/console",
                     "/hdsd",

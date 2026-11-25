@@ -1,10 +1,43 @@
 type FilmSource = "avs" | "kk";
 
+export interface DiscordProfile {
+  id: string;
+  username: string;
+  avatar: string | null;
+}
+
 export interface User {
   id: number;
   username: string;
   display_name: string;
   created_at: number;
+  discord: DiscordProfile | null;
+  has_password: boolean;
+  has_rpc_token: boolean;
+}
+
+export interface WatchingPresence {
+  film_id: string;
+  film_title: string;
+  film_poster: string;
+  episode_slug: string;
+  episode_name: string;
+  position: number;
+  duration: number;
+  playing: boolean;
+  updated_at: number;
+}
+
+export interface PresenceResponse {
+  user: Pick<User, "id" | "username" | "display_name" | "discord">;
+  presence: WatchingPresence | null;
+  stale_after_seconds: number;
+  discord_client_id: string | null;
+}
+
+export interface DiscordStatus {
+  enabled: boolean;
+  client_id: string | null;
 }
 
 export interface FilmRef {
@@ -48,6 +81,8 @@ const messages: Record<string, string> = {
   username_taken: "Tên đăng nhập đã được sử dụng.",
   too_large: "Dữ liệu gửi lên quá lớn.",
   rate_limited: "Bạn thao tác quá nhanh. Vui lòng thử lại sau.",
+  password_required: "Hãy đặt mật khẩu trước khi hủy liên kết Discord.",
+  already_linked: "Tài khoản Discord này đã được liên kết với tài khoản khác.",
 };
 
 export function accountErrorMessage(error: unknown): string {
@@ -138,6 +173,74 @@ export async function changePassword(
   new_password: string,
 ): Promise<void> {
   await request("/api/auth/password", body({ current_password, new_password }));
+}
+
+export async function getDiscordStatus(): Promise<DiscordStatus> {
+  const result = await request<{ enabled: boolean; client_id: string | null }>(
+    "/api/auth/discord/status",
+  );
+  return {
+    enabled: Boolean(result.enabled),
+    client_id: typeof result.client_id === "string" ? result.client_id : null,
+  };
+}
+
+export function discordAuthUrl(mode: "login" | "link", returnTo?: string): string {
+  const params = new URLSearchParams({ mode });
+  if (returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//")) {
+    params.set("return_to", returnTo);
+  }
+  return `/api/auth/discord?${params.toString()}`;
+}
+
+export async function unlinkDiscord(): Promise<User> {
+  const result = await request<{ user: User }>("/api/auth/discord/unlink", { method: "POST" });
+  return result.user;
+}
+
+export async function getMyPresence(): Promise<PresenceResponse> {
+  const result = await request<PresenceResponse>("/api/me/presence");
+  return {
+    user: result.user,
+    presence: result.presence ?? null,
+    stale_after_seconds: result.stale_after_seconds,
+    discord_client_id:
+      typeof result.discord_client_id === "string" ? result.discord_client_id : null,
+  };
+}
+
+export async function updatePresence(
+  payload: Omit<WatchingPresence, "updated_at">,
+  keepalive = false,
+): Promise<void> {
+  await request("/api/me/presence", {
+    ...body(payload),
+    method: "PUT",
+    keepalive,
+  });
+}
+
+export async function clearPresence(keepalive = false): Promise<void> {
+  await request("/api/me/presence", { method: "DELETE", keepalive });
+}
+
+export async function createRpcToken(): Promise<string> {
+  const result = await request<{ token: string }>("/api/me/rpc-token", { method: "POST" });
+  return result.token;
+}
+
+export async function revokeRpcToken(): Promise<void> {
+  await request("/api/me/rpc-token", { method: "DELETE" });
+}
+
+export function formatWatchClock(seconds: number): string {
+  const total = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 export async function getFavorites(): Promise<{ film: FilmRef; saved_at: number }[]> {

@@ -1,10 +1,27 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode, ReactElement } from "react";
+import Link from "next/link";
+import { useRouter } from "next/router";
 import { useForm } from "react-hook-form";
 import type { UseFormRegisterReturn } from "react-hook-form";
 import { toast } from "react-hot-toast";
+import clsx from "clsx";
 import { useAuth } from "@/context/AuthContext";
-import { accountErrorMessage, changePassword, updateProfile } from "@/lib/account";
+import {
+  accountErrorMessage,
+  changePassword,
+  createRpcToken,
+  currentUser,
+  discordAuthUrl,
+  formatWatchClock,
+  getDiscordStatus,
+  getMyPresence,
+  revokeRpcToken,
+  unlinkDiscord,
+  updateProfile,
+} from "@/lib/account";
+import type { DiscordStatus, PresenceResponse } from "@/lib/account";
+import { paths } from "@/lib/paths";
 
 interface ProfileFields {
   display_name: string;
@@ -16,17 +33,129 @@ interface PasswordFields {
   confirmation: string;
 }
 
+function discordCallbackErrorMessage(code: string): string {
+  switch (code) {
+    case "not_configured":
+      return "Đăng nhập Discord chưa được cấu hình trên máy chủ.";
+    case "already_linked":
+      return "Tài khoản Discord này đã được liên kết với tài khoản khác.";
+    case "access_denied":
+      return "Bạn đã hủy ủy quyền kết nối Discord.";
+    case "invalid_state":
+      return "Phiên xác thực Discord không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.";
+    case "unauthenticated":
+      return "Vui lòng đăng nhập trước khi liên kết tài khoản Discord.";
+    case "token_exchange_failed":
+    case "profile_fetch_failed":
+    case "oauth_failed":
+      return "Không thể xác thực với Discord. Vui lòng thử lại sau.";
+    default:
+      return "Không thể kết nối Discord. Vui lòng thử lại.";
+  }
+}
+
 export default function AccountPage(): ReactElement {
+  const router = useRouter();
   const { user, loading, openAuth, setUser, logout } = useAuth();
   const [profileBusy, setProfileBusy] = useState(false);
   const [passwordBusy, setPasswordBusy] = useState(false);
+  const [discordStatus, setDiscordStatus] = useState<DiscordStatus | null>(null);
+  const [presenceData, setPresenceData] = useState<PresenceResponse | null>(null);
+  const [presenceRefreshing, setPresenceRefreshing] = useState(false);
+  const [unlinkBusy, setUnlinkBusy] = useState(false);
+  const [rpcBusy, setRpcBusy] = useState(false);
+  const [freshRpcToken, setFreshRpcToken] = useState<string | null>(null);
+  const [avatarError, setAvatarError] = useState(false);
+  const [posterError, setPosterError] = useState(false);
+  const handledQueryRef = useRef<string | null>(null);
+
   const profile = useForm<ProfileFields>({
     defaultValues: { display_name: user?.display_name ?? "" },
   });
+  const password = useForm<PasswordFields>();
+
+  useEffect(() => {
+    if (!router.isReady) return;
+    const discordQuery =
+      typeof router.query.discord === "string" ? router.query.discord : undefined;
+    const discordError =
+      typeof router.query.discord_error === "string" ? router.query.discord_error : undefined;
+    if (!discordQuery && !discordError) return;
+
+    const signature = `${discordQuery ?? ""}|${discordError ?? ""}`;
+    if (handledQueryRef.current === signature) return;
+    handledQueryRef.current = signature;
+
+    if (discordQuery === "linked") {
+      toast.success("Đã liên kết tài khoản Discord thành công.");
+      void currentUser()
+        .then((fresh) => setUser(fresh))
+        .catch(() => undefined);
+    } else if (discordQuery === "login") {
+      toast.success("Đăng nhập bằng Discord thành công.");
+    } else if (discordError) {
+      toast.error(discordCallbackErrorMessage(discordError));
+    }
+
+    void router.replace(paths.account, undefined, { shallow: true });
+  }, [router, router.isReady, router.query.discord, router.query.discord_error, setUser]);
+
   useEffect(() => {
     if (user) profile.reset({ display_name: user.display_name });
   }, [profile, user?.id]);
-  const password = useForm<PasswordFields>();
+
+  useEffect(() => {
+    setAvatarError(false);
+  }, [user?.discord?.avatar]);
+
+  useEffect(() => {
+    setPosterError(false);
+  }, [presenceData?.presence?.film_poster]);
+
+  const refreshPresence = useCallback(async () => {
+    setPresenceRefreshing(true);
+    try {
+      const result = await getMyPresence();
+      setPresenceData(result);
+    } catch {
+      // Keep existing state on transient errors.
+    } finally {
+      setPresenceRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setPresenceData(null);
+      setFreshRpcToken(null);
+      return undefined;
+    }
+    let active = true;
+    void getDiscordStatus()
+      .then((status) => {
+        if (active) setDiscordStatus(status);
+      })
+      .catch(() => {
+        if (active) setDiscordStatus({ enabled: false, client_id: null });
+      });
+    const loadPresence = async () => {
+      try {
+        const result = await getMyPresence();
+        if (active) setPresenceData(result);
+      } catch {
+        // Non-blocking on initial/background refresh.
+      }
+    };
+    void loadPresence();
+    const interval = setInterval(() => {
+      void loadPresence();
+    }, 15000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [user?.id]);
+
   if (loading)
     return (
       <AccountShell>
@@ -63,10 +192,14 @@ export default function AccountPage(): ReactElement {
 
   const savePassword = async (fields: PasswordFields) => {
     setPasswordBusy(true);
+    const hadPassword = user.has_password;
     try {
-      await changePassword(fields.current_password, fields.new_password);
+      await changePassword(hadPassword ? fields.current_password : "", fields.new_password);
       password.reset();
-      toast.success("Đã đổi mật khẩu.");
+      if (!hadPassword) {
+        setUser({ ...user, has_password: true });
+      }
+      toast.success(hadPassword ? "Đã đổi mật khẩu." : "Đã đặt mật khẩu thành công.");
     } catch (error: unknown) {
       toast.error(accountErrorMessage(error));
     } finally {
@@ -74,11 +207,364 @@ export default function AccountPage(): ReactElement {
     }
   };
 
+  const handleUnlinkDiscord = async () => {
+    setUnlinkBusy(true);
+    try {
+      const nextUser = await unlinkDiscord();
+      setUser(nextUser);
+      toast.success("Đã hủy liên kết tài khoản Discord.");
+    } catch (error: unknown) {
+      toast.error(accountErrorMessage(error));
+    } finally {
+      setUnlinkBusy(false);
+    }
+  };
+
+  const handleCreateRpcToken = async () => {
+    setRpcBusy(true);
+    try {
+      const token = await createRpcToken();
+      setFreshRpcToken(token);
+      setUser({ ...user, has_rpc_token: true });
+      toast.success("Đã tạo mã kết nối RPC mới.");
+    } catch (error: unknown) {
+      toast.error(accountErrorMessage(error));
+    } finally {
+      setRpcBusy(false);
+    }
+  };
+
+  const handleRevokeRpcToken = async () => {
+    setRpcBusy(true);
+    try {
+      await revokeRpcToken();
+      setFreshRpcToken(null);
+      setUser({ ...user, has_rpc_token: false });
+      toast.success("Đã thu hồi mã kết nối RPC.");
+    } catch (error: unknown) {
+      toast.error(accountErrorMessage(error));
+    } finally {
+      setRpcBusy(false);
+    }
+  };
+
+  const copyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast.success(`Đã sao chép ${label}.`);
+    } catch {
+      toast.error("Không thể sao chép tự động. Vui lòng sao chép thủ công.");
+    }
+  };
+
+  const initial = user.display_name.trim().charAt(0).toUpperCase() || "A";
+  const discordAvatar = user.discord?.avatar && !avatarError ? user.discord.avatar : null;
+  const presence = presenceData?.presence ?? null;
+  const progressPercent =
+    presence && presence.duration > 0
+      ? Math.min(100, Math.max(0, (presence.position / presence.duration) * 100))
+      : 0;
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "https://animora.local";
+  const resolvedClientId =
+    discordStatus?.client_id ?? presenceData?.discord_client_id ?? "<DISCORD_CLIENT_ID>";
+  const rpcCommand = freshRpcToken
+    ? `animora_rpc.exe --server ${origin} --token ${freshRpcToken} --client-id ${resolvedClientId} --init`
+    : "";
+
   return (
     <AccountShell>
-      <h1 className="text-white text-2xl font-semibold">Tài khoản</h1>
-      <p className="text-gray-400 text-sm mt-2">@{user.username}</p>
-      <form onSubmit={profile.handleSubmit(saveProfile)} className="mt-8 max-w-xl">
+      <div className="flex items-center gap-4">
+        {discordAvatar ? (
+          <img
+            src={discordAvatar}
+            alt={user.display_name}
+            onError={() => setAvatarError(true)}
+            className="h-14 w-14 rounded-full border-2 border-white/80 object-cover bg-[#1E2545]"
+          />
+        ) : (
+          <span className="inline-flex h-14 w-14 items-center justify-center rounded-full border-2 border-white/80 bg-primary text-xl font-semibold text-black">
+            {initial}
+          </span>
+        )}
+        <div className="min-w-0">
+          <h1 className="text-white text-2xl font-semibold truncate">{user.display_name}</h1>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-gray-400">
+            <span>@{user.username}</span>
+            {user.discord && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#5865F2]/20 px-2.5 py-0.5 text-xs font-medium text-[#A5B4FC]">
+                <i className="fa-brands fa-discord" aria-hidden="true" />
+                <span>@{user.discord.username}</span>
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-10 max-w-2xl rounded-xl border border-white/10 bg-[#1E2545]/60 p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <i className="fa-brands fa-discord text-xl text-[#5865F2]" aria-hidden="true" />
+            <h2 className="text-white text-lg font-medium">
+              Thẻ trạng thái đang xem &amp; Discord
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshPresence()}
+            disabled={presenceRefreshing}
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 px-3 py-1.5 text-xs text-gray-200 transition-colors hover:border-white/40 hover:text-white disabled:opacity-60"
+          >
+            <i
+              className={clsx("fa-solid fa-rotate", presenceRefreshing && "animate-spin")}
+              aria-hidden="true"
+            />
+            <span>Làm mới</span>
+          </button>
+        </div>
+
+        {/* Live Discord Rich Presence Preview Card */}
+        <div className="mt-5 rounded-xl border border-white/10 bg-[#111214] p-4 shadow-lg">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-gray-300">
+              <span
+                className={clsx(
+                  "inline-block h-2.5 w-2.5 rounded-full",
+                  presence
+                    ? presence.playing
+                      ? "bg-emerald-400 animate-pulse"
+                      : "bg-amber-400"
+                    : "bg-gray-500",
+                )}
+              />
+              <span>ĐANG XEM ANIMORA</span>
+            </div>
+            {presence && (
+              <span
+                className={clsx(
+                  "rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
+                  presence.playing
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300",
+                )}
+              >
+                {presence.playing ? "Đang phát" : "Tạm dừng"}
+              </span>
+            )}
+          </div>
+
+          {presence ? (
+            <div className="mt-3.5 flex items-center gap-4">
+              <div className="relative h-20 w-16 shrink-0 overflow-hidden rounded-lg bg-[#1E1F22] border border-white/10">
+                {presence.film_poster && !posterError ? (
+                  <img
+                    src={presence.film_poster}
+                    alt={presence.film_title}
+                    onError={() => setPosterError(true)}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-gray-500">
+                    <i className="fa-solid fa-film text-lg" aria-hidden="true" />
+                  </div>
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <Link
+                  href={paths.watch(presence.film_id, presence.episode_slug)}
+                  className="block truncate text-sm font-semibold text-white hover:text-primary transition-colors"
+                >
+                  {presence.film_title}
+                </Link>
+                <p className="mt-0.5 truncate text-xs text-gray-300">{presence.episode_name}</p>
+                <div className="mt-3">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className={clsx(
+                        "h-full rounded-full transition-all duration-300",
+                        presence.playing ? "bg-[#5865F2]" : "bg-amber-400",
+                      )}
+                      style={{ width: `${progressPercent}%` }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] tabular-nums text-gray-400">
+                    <span>{formatWatchClock(presence.position)}</span>
+                    <span>
+                      {presence.duration > 0 ? formatWatchClock(presence.duration) : "--:--"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-3.5 flex items-center gap-3 rounded-lg bg-[#1E1F22] px-4 py-4 text-xs text-gray-400">
+              <i className="fa-solid fa-tv text-base text-gray-500" aria-hidden="true" />
+              <span>
+                Chưa phát tập nào — mở một tập phim để hiển thị trạng thái trực tiếp.
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Discord Account Linking */}
+        <div className="mt-6 border-t border-white/10 pt-5">
+          <h3 className="text-sm font-semibold text-white">Liên kết tài khoản Discord</h3>
+          {user.discord ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-white/10 bg-[#111214]/60 p-3.5">
+              <div className="flex items-center gap-3 min-w-0">
+                {discordAvatar ? (
+                  <img
+                    src={discordAvatar}
+                    alt={user.discord.username}
+                    onError={() => setAvatarError(true)}
+                    className="h-10 w-10 shrink-0 rounded-full object-cover"
+                  />
+                ) : (
+                  <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#5865F2] text-white">
+                    <i className="fa-brands fa-discord" aria-hidden="true" />
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-white">
+                    @{user.discord.username}
+                  </p>
+                  <p className="truncate text-xs text-gray-400">ID: {user.discord.id}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleUnlinkDiscord()}
+                disabled={!user.has_password || unlinkBusy}
+                title={
+                  !user.has_password
+                    ? "Hãy đặt mật khẩu trước khi hủy liên kết Discord."
+                    : undefined
+                }
+                className="rounded-lg border border-red-500/40 px-3.5 py-2 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {unlinkBusy ? "Đang hủy..." : "Hủy liên kết"}
+              </button>
+            </div>
+          ) : discordStatus?.enabled ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-gray-300">
+                Liên kết tài khoản Discord để đồng bộ ảnh đại diện và đăng nhập nhanh.
+              </p>
+              <a
+                href={discordAuthUrl("link", paths.account)}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4]"
+              >
+                <i className="fa-brands fa-discord text-sm" aria-hidden="true" />
+                <span>Liên kết Discord</span>
+              </a>
+            </div>
+          ) : (
+            <p className="mt-2.5 text-xs text-gray-400">
+              {discordStatus === null
+                ? "Đang kiểm tra cấu hình Discord..."
+                : "Chức năng liên kết Discord chưa được cấu hình trên máy chủ (cần thiết lập DISCORD_CLIENT_ID và DISCORD_CLIENT_SECRET)."}
+            </p>
+          )}
+          {user.discord && !user.has_password && (
+            <p className="mt-2 text-xs text-amber-300/90">
+              Hãy đặt mật khẩu ở mục bên dưới trước khi hủy liên kết Discord để không mất quyền
+              truy cập tài khoản.
+            </p>
+          )}
+        </div>
+
+        {/* Discord Desktop RPC Bridge */}
+        <div className="mt-6 border-t border-white/10 pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">Cầu nối Discord Desktop</h3>
+            {user.has_rpc_token && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                Đã kích hoạt mã RPC
+              </span>
+            )}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-gray-300">
+            Để trạng thái đang xem hiện trực tiếp lên ứng dụng Discord Desktop giống lúc đang chơi
+            game, tạo mã kết nối RPC bên dưới và chạy{" "}
+            <code className="rounded bg-black/30 px-1.5 py-0.5 text-[11px] text-primary">
+              animora_rpc.exe
+            </code>{" "}
+            trên máy.
+          </p>
+          <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void handleCreateRpcToken()}
+              disabled={rpcBusy}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4] disabled:opacity-60"
+            >
+              <i className="fa-solid fa-key text-[11px]" aria-hidden="true" />
+              <span>
+                {rpcBusy
+                  ? "Đang xử lý..."
+                  : user.has_rpc_token
+                    ? "Tạo lại mã RPC"
+                    : "Tạo mã kết nối RPC"}
+              </span>
+            </button>
+            {user.has_rpc_token && (
+              <button
+                type="button"
+                onClick={() => void handleRevokeRpcToken()}
+                disabled={rpcBusy}
+                className="rounded-lg border border-white/20 px-3.5 py-2.5 text-xs font-semibold text-gray-200 transition-colors hover:border-red-400/60 hover:text-red-300 disabled:opacity-60"
+              >
+                Thu hồi mã
+              </button>
+            )}
+          </div>
+
+          {freshRpcToken && (
+            <div className="mt-4 rounded-lg border border-[#5865F2]/40 bg-[#111214] p-4">
+              <p className="text-xs font-medium text-amber-300">
+                Mã kết nối này chỉ hiển thị một lần — hãy sao chép và lưu lại ngay.
+              </p>
+              <div className="mt-3">
+                <span className="block text-[11px] font-medium uppercase tracking-wide text-gray-400">
+                  Mã kết nối RPC
+                </span>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <code className="flex-1 overflow-x-auto rounded bg-[#1E1F22] px-3 py-2 text-xs text-emerald-300">
+                    {freshRpcToken}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(freshRpcToken, "mã RPC")}
+                    className="shrink-0 rounded-md border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
+                  >
+                    Sao chép
+                  </button>
+                </div>
+              </div>
+              <div className="mt-3">
+                <span className="block text-[11px] font-medium uppercase tracking-wide text-gray-400">
+                  Lệnh khởi tạo nhanh
+                </span>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <code className="flex-1 overflow-x-auto whitespace-nowrap rounded bg-[#1E1F22] px-3 py-2 text-xs text-gray-200">
+                    {rpcCommand}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(rpcCommand, "lệnh khởi chạy")}
+                    className="shrink-0 rounded-md border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
+                  >
+                    Sao chép
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <form onSubmit={profile.handleSubmit(saveProfile)} className="mt-10 max-w-xl">
         <label className="text-white text-sm" htmlFor="display_name">
           Tên hiển thị
         </label>
@@ -105,15 +591,28 @@ export default function AccountPage(): ReactElement {
           {profileBusy ? "Đang lưu..." : "Lưu thay đổi"}
         </button>
       </form>
+
       <form onSubmit={password.handleSubmit(savePassword)} className="mt-12 max-w-xl">
-        <h2 className="text-white text-lg font-medium">Đổi mật khẩu</h2>
-        <PasswordField
-          id="current_password"
-          label="Mật khẩu hiện tại"
-          autoComplete="current-password"
-          register={password.register("current_password", { required: "Nhập mật khẩu hiện tại" })}
-          error={password.formState.errors.current_password?.message}
-        />
+        <h2 className="text-white text-lg font-medium">
+          {user.has_password ? "Đổi mật khẩu" : "Đặt mật khẩu"}
+        </h2>
+        {!user.has_password && (
+          <p className="mt-1.5 text-xs text-gray-400">
+            Tài khoản của bạn được tạo qua Discord. Đặt mật khẩu để có thể đăng nhập bằng tên đăng
+            nhập hoặc hủy liên kết Discord khi cần.
+          </p>
+        )}
+        {user.has_password && (
+          <PasswordField
+            id="current_password"
+            label="Mật khẩu hiện tại"
+            autoComplete="current-password"
+            register={password.register("current_password", {
+              required: "Nhập mật khẩu hiện tại",
+            })}
+            error={password.formState.errors.current_password?.message}
+          />
+        )}
         <PasswordField
           id="new_password"
           label="Mật khẩu mới"
@@ -141,7 +640,7 @@ export default function AccountPage(): ReactElement {
           disabled={passwordBusy}
           className="bg-primary text-black px-5 py-3 rounded-lg text-sm font-semibold mt-4 disabled:opacity-60"
         >
-          {passwordBusy ? "Đang lưu..." : "Đổi mật khẩu"}
+          {passwordBusy ? "Đang lưu..." : user.has_password ? "Đổi mật khẩu" : "Đặt mật khẩu"}
         </button>
       </form>
       <button

@@ -175,6 +175,10 @@ Tài khoản do engine quản lý, lưu trong `DATA_DIR/accounts.db` (SQLite, ch
 | `POST /api/auth/password` `{current_password, new_password}` | Đổi mật khẩu, xoá mọi phiên khác |
 | `GET` / `PUT {film}` / `DELETE ?id=` `/api/me/favorites` | Phim đã lưu (tối đa 500 phim mỗi tài khoản) |
 | `GET [?id=]` / `PUT {film, episode, position, duration}` / `DELETE ?id=` hoặc `DELETE ?all=1` `/api/me/progress` | Vị trí đang xem của từng tập (giữ 2000 mục mới nhất). `GET` không kèm `id` trả tập mới nhất của mỗi phim, tối đa 100 phim. `DELETE ?id=` xoá mọi tập của một phim; `DELETE ?all=1` xoá toàn bộ lịch sử của tài khoản |
+| `GET /api/auth/discord/status` | Kiểm tra server đã cấu hình Discord OAuth2 chưa và trả `client_id` |
+| `GET /api/auth/discord` / `callback` / `POST /api/auth/discord/unlink` | Đăng nhập, liên kết và hủy liên kết tài khoản Discord (OAuth2 `identify`) |
+| `GET` / `PUT` / `DELETE` `/api/me/presence` | Đọc, cập nhật và xóa trạng thái phim/tập/thời gian đang xem trực tiếp (hỗ trợ cookie phiên hoặc `Authorization: Bearer avs_rpc_...`, tự hết hạn sau 120 giây) |
+| `POST` / `DELETE` `/api/me/rpc-token` | Tạo mới hoặc thu hồi mã kết nối cá nhân cho cầu nối Discord Desktop Rich Presence |
 
 - Mật khẩu được băm bằng Argon2id (19 MiB, 2 vòng) với muối ngẫu nhiên; chỉ một phép băm chạy tại một thời điểm để giới hạn RAM.
 - Phiên là 32 byte ngẫu nhiên đặt trong cookie `avs_session` (`HttpOnly`, `SameSite=Lax`, `Secure` khi đi qua HTTPS, 30 ngày); cơ sở dữ liệu chỉ giữ SHA-256 của nó.
@@ -187,6 +191,16 @@ Tài khoản do engine quản lý, lưu trong `DATA_DIR/accounts.db` (SQLite, ch
 - `GET /health` trả `account_store_open`. Không mở được cơ sở dữ liệu thì phần còn lại của engine vẫn chạy, riêng các endpoint tài khoản trả `503`.
 
 **Sao lưu:** toàn bộ dữ liệu người dùng là volume `avs-accounts` (thư mục `/data` trong container). Mất volume là mất tài khoản.
+
+**Đăng nhập Discord & Discord Rich Presence (`animora_rpc`):**
+
+- Đặt `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET` (và tùy chọn `DISCORD_REDIRECT_URI`, mặc định `https://<host>/api/auth/discord/callback`) trong môi trường / `docker-compose.yml` để bật nút đăng nhập và liên kết Discord. Trên Discord Developer Portal, thêm Redirect URI `https://phim.lvn123.site/api/auth/discord/callback`.
+- Khi xem phim, trình phát cập nhật trạng thái (`PUT /api/me/presence`) để hiện thẻ đang xem (tên phim, tập, thời gian) ngay trong `/tai-khoan` và menu tài khoản.
+- Để trạng thái hiện trực tiếp lên hồ sơ ứng dụng **Discord Desktop** như lúc chơi game (Rich Presence `Watching`, có tên phim, tập, poster và thanh thời gian chạy thực), tạo mã RPC trong `/tai-khoan` rồi chạy binary `animora_rpc` (`cargo build --release --bin animora_rpc`):
+  ```text
+  animora_rpc.exe --server https://phim.lvn123.site --token <avs_rpc_...> --client-id <DISCORD_CLIENT_ID> --init
+  ```
+  Lần đầu `--init` lưu file `animora-rpc.json` cạnh file `.exe`; các lần sau chỉ cần chạy `animora_rpc.exe`.
 
 ### Đề xuất cho bạn
 

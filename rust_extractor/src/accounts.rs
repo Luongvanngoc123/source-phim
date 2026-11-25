@@ -1,5 +1,5 @@
 use crate::http::{self, Request};
-use crate::store::{AccountStore, Episode, StoreError, User};
+use crate::store::{AccountStore, DiscordProfile, Episode, StoreError, User, WatchingPresence};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2, Params, Version,
@@ -14,6 +14,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SESSION_MAX_AGE: i64 = 30 * 24 * 60 * 60;
+const OAUTH_STATE_TTL: Duration = Duration::from_secs(600);
+const OAUTH_STATE_CAP: usize = 512;
+const PRESENCE_STALE_AFTER_SECONDS: i64 = 120;
+const RPC_TOKEN_PREFIX: &str = "avs_rpc_";
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 static PASSWORD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -25,10 +29,51 @@ static ARGON2: LazyLock<Option<Argon2<'static>>> = LazyLock::new(|| {
 
 use argon2::Algorithm;
 
+#[derive(Clone, Debug)]
+struct DiscordConfig {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: Option<String>,
+}
+
+impl DiscordConfig {
+    fn from_env() -> Option<Self> {
+        let client_id = std::env::var("DISCORD_CLIENT_ID")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())?;
+        let client_secret = std::env::var("DISCORD_CLIENT_SECRET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())?;
+        let redirect_uri = std::env::var("DISCORD_REDIRECT_URI")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        Some(Self {
+            client_id,
+            client_secret,
+            redirect_uri,
+        })
+    }
+}
+
+struct OAuthState {
+    created_at: std::time::Instant,
+    link_user_id: Option<i64>,
+    return_to: String,
+}
+
 #[derive(Clone)]
 pub struct AccountState {
     pub store: Option<Arc<AccountStore>>,
     limits: Arc<Mutex<RateLimits>>,
+    discord: Option<DiscordConfig>,
+    oauth_states: Arc<Mutex<HashMap<String, OAuthState>>>,
+}
+
+pub fn discord_oauth_enabled() -> bool {
+    DiscordConfig::from_env().is_some()
 }
 
 #[derive(Default)]
@@ -61,6 +106,8 @@ impl AccountState {
         Self {
             store,
             limits: Arc::new(Mutex::new(RateLimits::default())),
+            discord: DiscordConfig::from_env(),
+            oauth_states: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -160,12 +207,21 @@ fn dispatch(
         ("GET", "/api/auth/me") => me(stream, request, state, head_only),
         ("POST", "/api/auth/profile") => profile(stream, request, state, head_only),
         ("POST", "/api/auth/password") => password(stream, request, state, head_only),
+        ("GET", "/api/auth/discord/status") => discord_status(stream, state, head_only),
+        ("GET", "/api/auth/discord") => discord_start(stream, request, state, head_only),
+        ("GET", "/api/auth/discord/callback") => discord_callback(stream, request, state, head_only),
+        ("POST", "/api/auth/discord/unlink") => discord_unlink(stream, request, state, head_only),
         ("GET", "/api/me/favorites") => favorites_list(stream, request, state, head_only),
         ("PUT", "/api/me/favorites") => favorite_save(stream, request, state, head_only),
         ("DELETE", "/api/me/favorites") => favorite_remove(stream, request, state, head_only),
         ("GET", "/api/me/progress") => progress_list(stream, request, state, head_only),
         ("PUT", "/api/me/progress") => progress_save(stream, request, state, head_only),
         ("DELETE", "/api/me/progress") => progress_remove(stream, request, state, head_only),
+        ("GET", "/api/me/presence") => presence_get(stream, request, state, head_only),
+        ("PUT", "/api/me/presence") => presence_put(stream, request, state, head_only),
+        ("DELETE", "/api/me/presence") => presence_delete(stream, request, state, head_only),
+        ("POST", "/api/me/rpc-token") => rpc_token_create(stream, request, state, head_only),
+        ("DELETE", "/api/me/rpc-token") => rpc_token_delete(stream, request, state, head_only),
         _ => {
             send_error(
                 stream,
@@ -303,10 +359,17 @@ fn login(
         Ok(record) => record,
         Err(_) => return Err(Some((stream, unavailable_error()))),
     };
-    let candidate = record
+    let has_usable_password = record
         .as_ref()
-        .map_or(DUMMY_HASH, |value| value.password_phc.as_str());
-    let valid = verify_password(password, candidate);
+        .is_some_and(|value| value.user.has_password && !value.password_phc.is_empty());
+    let candidate = if has_usable_password {
+        record
+            .as_ref()
+            .map_or(DUMMY_HASH, |value| value.password_phc.as_str())
+    } else {
+        DUMMY_HASH
+    };
+    let valid = verify_password(password, candidate) && has_usable_password;
     let Some(record) = record else {
         record_failed_user(&state.limits, &key);
         return Err(Some((
@@ -459,10 +522,6 @@ fn password(
         Ok(value) => value,
         Err(error) => return Err(Some((stream, error))),
     };
-    let current = match value.get("current_password").and_then(Value::as_str) {
-        Some(value) => value,
-        None => return Err(Some((stream, invalid("current_password")))),
-    };
     let new_password = match value.get("new_password").and_then(Value::as_str) {
         Some(value) if (8..=128).contains(&value.chars().count()) => value,
         _ => return Err(Some((stream, invalid("new_password")))),
@@ -474,17 +533,23 @@ fn password(
         Ok(Some(record)) => record,
         _ => return Err(Some((stream, unavailable_error()))),
     };
-    if !verify_password(current, &record.password_phc) {
-        return Err(Some((
-            stream,
-            ApiError {
-                status: "401 Unauthorized",
-                code: "invalid_credentials",
-                message: "Invalid password",
-                field: None,
-                retry_after: None,
-            },
-        )));
+    if record.user.has_password {
+        let current = match value.get("current_password").and_then(Value::as_str) {
+            Some(value) => value,
+            None => return Err(Some((stream, invalid("current_password")))),
+        };
+        if !verify_password(current, &record.password_phc) {
+            return Err(Some((
+                stream,
+                ApiError {
+                    status: "401 Unauthorized",
+                    code: "invalid_credentials",
+                    message: "Invalid password",
+                    field: None,
+                    retry_after: None,
+                },
+            )));
+        }
     }
     let Some(password_phc) = hash_password(new_password) else {
         return Err(Some((stream, unavailable_error())));
@@ -504,6 +569,378 @@ fn password(
         false,
     );
     Ok(())
+}
+
+fn discord_status(
+    stream: std::net::TcpStream,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let client_id = state.discord.as_ref().map(|config| config.client_id.as_str());
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({
+            "success": true,
+            "enabled": client_id.is_some(),
+            "client_id": client_id,
+        }),
+        None,
+        false,
+    );
+    Ok(())
+}
+
+fn discord_start(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let Some(config) = state.discord.as_ref() else {
+        send_redirect(stream, head_only, "/tai-khoan?discord_error=not_configured", &[]);
+        return Ok(());
+    };
+    let is_link = query_param(&request.query, "mode").as_deref() == Some("link");
+    let link_user_id = if is_link {
+        match require_auth(request, state) {
+            Ok(auth) => Some(auth.user.id),
+            Err(_) => {
+                send_redirect(stream, head_only, "/tai-khoan?discord_error=unauthenticated", &[]);
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let return_to = safe_return_to(
+        query_param(&request.query, "return_to").as_deref(),
+        if is_link { "/tai-khoan" } else { "/" },
+    );
+    let Some(redirect_uri) = discord_redirect_uri(config, request) else {
+        send_redirect(stream, head_only, "/tai-khoan?discord_error=not_configured", &[]);
+        return Ok(());
+    };
+    let mut state_bytes = [0_u8; 24];
+    if getrandom(&mut state_bytes).is_err() {
+        send_redirect(stream, head_only, "/tai-khoan?discord_error=server_error", &[]);
+        return Ok(());
+    }
+    let state_token = URL_SAFE_NO_PAD.encode(state_bytes);
+    {
+        let Ok(mut states) = state.oauth_states.lock() else {
+            send_redirect(stream, head_only, "/tai-khoan?discord_error=server_error", &[]);
+            return Ok(());
+        };
+        states.retain(|_, entry| entry.created_at.elapsed() < OAUTH_STATE_TTL);
+        while states.len() >= OAUTH_STATE_CAP {
+            let Some(oldest_key) = states
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            states.remove(&oldest_key);
+        }
+        states.insert(
+            state_token.clone(),
+            OAuthState {
+                created_at: std::time::Instant::now(),
+                link_user_id,
+                return_to,
+            },
+        );
+    }
+    let authorize_url = format!(
+        "https://discord.com/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=identify&state={}",
+        avs_direct_m3u8::url_encode(&config.client_id),
+        avs_direct_m3u8::url_encode(&redirect_uri),
+        avs_direct_m3u8::url_encode(&state_token),
+    );
+    let cookie = discord_state_cookie(&state_token, request);
+    send_redirect(stream, head_only, &authorize_url, &[cookie]);
+    Ok(())
+}
+
+fn discord_callback(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let clear_cookie = clear_discord_state_cookie(request);
+    let Some(config) = state.discord.as_ref() else {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=not_configured",
+            &[clear_cookie],
+        );
+        return Ok(());
+    };
+    if query_param(&request.query, "error").is_some() {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=denied",
+            &[clear_cookie],
+        );
+        return Ok(());
+    }
+    let state_param = query_param(&request.query, "state");
+    let cookie_state = named_cookie(request, "avs_discord_state");
+    let oauth_state = match (state_param, cookie_state) {
+        (Some(param), Some(cookie)) if !param.is_empty() && param == cookie => state
+            .oauth_states
+            .lock()
+            .ok()
+            .and_then(|mut states| states.remove(&param))
+            .filter(|entry| entry.created_at.elapsed() < OAUTH_STATE_TTL),
+        _ => None,
+    };
+    let Some(oauth_state) = oauth_state else {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=invalid_state",
+            &[clear_cookie],
+        );
+        return Ok(());
+    };
+    let Some(code) = query_param(&request.query, "code").filter(|value| !value.is_empty()) else {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=invalid_state",
+            &[clear_cookie],
+        );
+        return Ok(());
+    };
+    let Some(redirect_uri) = discord_redirect_uri(config, request) else {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=not_configured",
+            &[clear_cookie],
+        );
+        return Ok(());
+    };
+    let (profile, display_name) = match exchange_discord_code(config, &code, &redirect_uri) {
+        Ok(result) => result,
+        Err(error_code) => {
+            send_redirect(
+                stream,
+                head_only,
+                &format!("/tai-khoan?discord_error={error_code}"),
+                &[clear_cookie],
+            );
+            return Ok(());
+        }
+    };
+    let Some(store) = state.store.as_ref() else {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=server_error",
+            &[clear_cookie],
+        );
+        return Ok(());
+    };
+    if let Some(uid) = oauth_state.link_user_id {
+        let target = match store.link_discord(uid, &profile) {
+            Ok(Some(_)) => "/tai-khoan?discord=linked",
+            Err(StoreError::Conflict) => "/tai-khoan?discord_error=already_linked",
+            Ok(None) => "/tai-khoan?discord_error=unauthenticated",
+            Err(_) => "/tai-khoan?discord_error=server_error",
+        };
+        send_redirect(stream, head_only, target, &[clear_cookie]);
+        return Ok(());
+    }
+
+    let user = match store.find_user_by_discord_id(&profile.id) {
+        Ok(Some(existing)) => {
+            let _ = store.link_discord(existing.id, &profile);
+            existing
+        }
+        Ok(None) => {
+            match store.create_discord_user(&profile.username, &display_name, &profile, now()) {
+                Ok(created) => created,
+                Err(_) => {
+                    send_redirect(
+                        stream,
+                        head_only,
+                        "/tai-khoan?discord_error=server_error",
+                        &[clear_cookie],
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Err(_) => {
+            send_redirect(
+                stream,
+                head_only,
+                "/tai-khoan?discord_error=server_error",
+                &[clear_cookie],
+            );
+            return Ok(());
+        }
+    };
+    let Some((token, hash)) = new_session() else {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=server_error",
+            &[clear_cookie],
+        );
+        return Ok(());
+    };
+    if store
+        .create_session(&hash, user.id, now() + SESSION_MAX_AGE)
+        .is_err()
+    {
+        send_redirect(
+            stream,
+            head_only,
+            "/tai-khoan?discord_error=server_error",
+            &[clear_cookie],
+        );
+        return Ok(());
+    }
+    let location = append_query_param(&oauth_state.return_to, "discord=login");
+    let session_cookie = cookie_header(&token, request);
+    send_redirect(stream, head_only, &location, &[clear_cookie, session_cookie]);
+    Ok(())
+}
+
+fn discord_unlink(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let auth = match require_auth(request, state) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    if !auth.user.has_password {
+        return Err(Some((
+            stream,
+            ApiError {
+                status: "400 Bad Request",
+                code: "password_required",
+                message: "Set a password before unlinking Discord",
+                field: None,
+                retry_after: None,
+            },
+        )));
+    }
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    let user = match store.unlink_discord(auth.user.id) {
+        Ok(Some(user)) => user,
+        Ok(None) => return Err(Some((stream, unauthenticated()))),
+        Err(_) => return Err(Some((stream, unavailable_error()))),
+    };
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({"success": true, "user": user}),
+        None,
+        false,
+    );
+    Ok(())
+}
+
+fn exchange_discord_code(
+    config: &DiscordConfig,
+    code: &str,
+    redirect_uri: &str,
+) -> Result<(DiscordProfile, String), &'static str> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let form_body = format!(
+        "grant_type=authorization_code&client_id={}&client_secret={}&code={}&redirect_uri={}",
+        avs_direct_m3u8::url_encode(&config.client_id),
+        avs_direct_m3u8::url_encode(&config.client_secret),
+        avs_direct_m3u8::url_encode(code),
+        avs_direct_m3u8::url_encode(redirect_uri),
+    );
+    let token_text = agent
+        .post("https://discord.com/api/v10/oauth2/token")
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .set("Accept", "application/json")
+        .send_string(&form_body)
+        .map_err(|_| "token_exchange_failed")?
+        .into_string()
+        .map_err(|_| "token_exchange_failed")?;
+    let token_json: Value =
+        serde_json::from_str(&token_text).map_err(|_| "token_exchange_failed")?;
+    let access_token = token_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("token_exchange_failed")?;
+
+    let user_text = agent
+        .get("https://discord.com/api/v10/users/@me")
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|_| "profile_fetch_failed")?
+        .into_string()
+        .map_err(|_| "profile_fetch_failed")?;
+    let user_json: Value = serde_json::from_str(&user_text).map_err(|_| "profile_fetch_failed")?;
+    let id = user_json
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_digit())
+        })
+        .ok_or("profile_fetch_failed")?
+        .to_string();
+    let username: String = user_json
+        .get("username")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("profile_fetch_failed")?
+        .chars()
+        .take(64)
+        .collect();
+    let display_name: String = user_json
+        .get("global_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&username)
+        .chars()
+        .take(40)
+        .collect();
+    let avatar = user_json
+        .get("avatar")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .map(|hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128"));
+    Ok((
+        DiscordProfile {
+            id,
+            username,
+            avatar,
+        },
+        display_name,
+    ))
 }
 
 fn favorites_list(
@@ -753,6 +1190,230 @@ fn progress_remove(
     Ok(())
 }
 
+fn presence_put(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let auth = match require_auth(request, state) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    let value = match body_json(request) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    let film_id = match string_field(&value, "film_id", 160) {
+        Ok(value) => value,
+        Err(_) => return Err(Some((stream, invalid("film_id")))),
+    };
+    let film_title = match string_field(&value, "film_title", 200) {
+        Ok(value) => value,
+        Err(_) => return Err(Some((stream, invalid("film_title")))),
+    };
+    let film_poster = match value.get("film_poster") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) if text.chars().count() <= 512 => text.clone(),
+        _ => return Err(Some((stream, invalid("film_poster")))),
+    };
+    let episode_slug = match string_field(&value, "episode_slug", 160) {
+        Ok(value) => value,
+        Err(_) => return Err(Some((stream, invalid("episode_slug")))),
+    };
+    let episode_name = match string_field(&value, "episode_name", 120) {
+        Ok(value) => value,
+        Err(_) => return Err(Some((stream, invalid("episode_name")))),
+    };
+    let position = match value
+        .get("position")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        Some(value) => value,
+        None => return Err(Some((stream, invalid("position")))),
+    };
+    let duration = match value
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        Some(value) => value,
+        None => return Err(Some((stream, invalid("duration")))),
+    };
+    let playing = match value.get("playing").and_then(Value::as_bool) {
+        Some(value) => value,
+        None => return Err(Some((stream, invalid("playing")))),
+    };
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    let presence = WatchingPresence {
+        film_id,
+        film_title,
+        film_poster,
+        episode_slug,
+        episode_name,
+        position,
+        duration,
+        playing,
+        updated_at: now(),
+    };
+    if store.upsert_presence(auth.user.id, &presence).is_err() {
+        return Err(Some((stream, unavailable_error())));
+    }
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({"success": true, "presence": presence}),
+        None,
+        false,
+    );
+    Ok(())
+}
+
+fn presence_delete(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let auth = match require_auth(request, state) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    if store.clear_presence(auth.user.id).is_err() {
+        return Err(Some((stream, unavailable_error())));
+    }
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({"success": true}),
+        None,
+        false,
+    );
+    Ok(())
+}
+
+fn presence_get(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    let user = if request.header("authorization").is_some() {
+        let Some(hash) = bearer_rpc_token_hash(request) else {
+            return Err(Some((stream, unauthenticated())));
+        };
+        match store.find_user_by_rpc_token(&hash) {
+            Ok(Some(user)) => user,
+            Ok(None) => return Err(Some((stream, unauthenticated()))),
+            Err(_) => return Err(Some((stream, unavailable_error()))),
+        }
+    } else {
+        match require_auth(request, state) {
+            Ok(auth) => auth.user,
+            Err(error) => return Err(Some((stream, error))),
+        }
+    };
+    let current_now = now();
+    let presence = match store.get_presence(user.id) {
+        Ok(value) => value.filter(|entry| {
+            current_now.saturating_sub(entry.updated_at) <= PRESENCE_STALE_AFTER_SECONDS
+        }),
+        Err(_) => return Err(Some((stream, unavailable_error()))),
+    };
+    let client_id = state.discord.as_ref().map(|config| config.client_id.as_str());
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({
+            "success": true,
+            "user": {
+                "id": user.id,
+                "username": user.username,
+                "display_name": user.display_name,
+                "discord": user.discord,
+            },
+            "presence": presence,
+            "stale_after_seconds": PRESENCE_STALE_AFTER_SECONDS,
+            "discord_client_id": client_id,
+        }),
+        None,
+        false,
+    );
+    Ok(())
+}
+
+fn rpc_token_create(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let auth = match require_auth(request, state) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    let mut bytes = [0_u8; 32];
+    if getrandom(&mut bytes).is_err() {
+        return Err(Some((stream, unavailable_error())));
+    }
+    let token = format!("{RPC_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
+    let hash = token_hash(&bytes);
+    if store.set_rpc_token_hash(auth.user.id, Some(&hash)).is_err() {
+        return Err(Some((stream, unavailable_error())));
+    }
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({"success": true, "token": token}),
+        None,
+        false,
+    );
+    Ok(())
+}
+
+fn rpc_token_delete(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let auth = match require_auth(request, state) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    if store.set_rpc_token_hash(auth.user.id, None).is_err() {
+        return Err(Some((stream, unavailable_error())));
+    }
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({"success": true}),
+        None,
+        false,
+    );
+    Ok(())
+}
+
 fn require_auth(request: &Request, state: &AccountState) -> Result<Authenticated, ApiError> {
     let Some(token) = session_cookie(request) else {
         return Err(unauthenticated());
@@ -798,6 +1459,118 @@ fn send_json(
         false,
         &extra,
     );
+}
+
+fn send_redirect(
+    stream: std::net::TcpStream,
+    head_only: bool,
+    location: &str,
+    set_cookies: &[String],
+) {
+    let mut extra = Vec::with_capacity(1 + set_cookies.len());
+    extra.push(("Location", location.to_string()));
+    for cookie in set_cookies {
+        extra.push(("Set-Cookie", cookie.clone()));
+    }
+    http::send_response(
+        stream,
+        "302 Found",
+        "text/plain; charset=utf-8",
+        b"",
+        head_only,
+        Some("no-store"),
+        false,
+        &extra,
+    );
+}
+
+fn safe_return_to(raw: Option<&str>, fallback: &str) -> String {
+    let Some(value) = raw else {
+        return fallback.to_string();
+    };
+    let trimmed = value.trim();
+    if trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.starts_with("/\\")
+        && trimmed.len() <= 512
+        && !trimmed.bytes().any(|byte| byte.is_ascii_control())
+    {
+        trimmed.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn append_query_param(url: &str, param: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (url, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match fragment {
+        Some(after) => format!("{base}{sep}{param}#{after}"),
+        None => format!("{base}{sep}{param}"),
+    }
+}
+
+fn discord_redirect_uri(config: &DiscordConfig, request: &Request) -> Option<String> {
+    if let Some(uri) = config.redirect_uri.as_ref() {
+        return Some(uri.clone());
+    }
+    let host = request.header("host")?.trim();
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return None;
+    }
+    let proto = if secure_cookie(request) {
+        "https"
+    } else {
+        "http"
+    };
+    Some(format!("{proto}://{host}/api/auth/discord/callback"))
+}
+
+fn discord_state_cookie(state_value: &str, request: &Request) -> String {
+    format!(
+        "avs_discord_state={state_value}; HttpOnly; SameSite=Lax; Path=/api/auth/discord; Max-Age=600{}",
+        if secure_cookie(request) {
+            "; Secure"
+        } else {
+            ""
+        }
+    )
+}
+
+fn clear_discord_state_cookie(request: &Request) -> String {
+    format!(
+        "avs_discord_state=; HttpOnly; SameSite=Lax; Path=/api/auth/discord; Max-Age=0{}",
+        if secure_cookie(request) {
+            "; Secure"
+        } else {
+            ""
+        }
+    )
+}
+
+fn parse_rpc_token_hash(token: &str) -> Option<Vec<u8>> {
+    let encoded = token.strip_prefix(RPC_TOKEN_PREFIX)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    Some(token_hash(&bytes))
+}
+
+fn bearer_rpc_token_hash(request: &Request) -> Option<Vec<u8>> {
+    let auth = request.header("authorization")?.trim();
+    let (scheme, token) = auth.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    parse_rpc_token_hash(token.trim())
 }
 
 fn send_error(stream: std::net::TcpStream, head_only: bool, error: ApiError) {
@@ -934,11 +1707,15 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
-fn session_cookie(request: &Request) -> Option<&str> {
+fn named_cookie<'a>(request: &'a Request, wanted: &str) -> Option<&'a str> {
     request.header("cookie")?.split(';').find_map(|part| {
         let (name, value) = part.trim().split_once('=')?;
-        (name == "avs_session" && !value.is_empty()).then_some(value)
+        (name == wanted && !value.is_empty()).then_some(value)
     })
+}
+
+fn session_cookie(request: &Request) -> Option<&str> {
+    named_cookie(request, "avs_session")
 }
 
 fn cookie_header(token: &str, request: &Request) -> String {
@@ -1186,5 +1963,52 @@ mod tests {
             peer_addr: "127.0.0.1:1".parse().expect("address"),
         };
         assert_eq!(session_cookie(&request), Some("abc"));
+    }
+
+    #[test]
+    fn safe_return_to_blocks_open_redirects_and_crlf() {
+        assert_eq!(safe_return_to(Some("/tai-khoan"), "/"), "/tai-khoan");
+        assert_eq!(safe_return_to(Some("/xem/slug?ep=1"), "/"), "/xem/slug?ep=1");
+        assert_eq!(safe_return_to(Some("//evil.com/path"), "/"), "/");
+        assert_eq!(safe_return_to(Some("/\\evil.com"), "/"), "/");
+        assert_eq!(safe_return_to(Some("https://evil.com"), "/"), "/");
+        assert_eq!(safe_return_to(Some("/ok\r\nX-Injected: 1"), "/"), "/");
+        assert_eq!(safe_return_to(Some("/ok\nfoo"), "/"), "/");
+        assert_eq!(safe_return_to(None, "/tai-khoan"), "/tai-khoan");
+    }
+
+    #[test]
+    fn parses_and_validates_bearer_rpc_tokens() {
+        let raw_bytes = [0xAB_u8; 32];
+        let valid_token = format!("{RPC_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw_bytes));
+        let expected_hash = token_hash(&raw_bytes);
+        assert_eq!(parse_rpc_token_hash(&valid_token), Some(expected_hash.clone()));
+        assert_eq!(parse_rpc_token_hash("wrong_prefix"), None);
+        assert_eq!(
+            parse_rpc_token_hash(&format!("{RPC_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode([1_u8; 16]))),
+            None
+        );
+
+        let request = Request {
+            method: "GET".to_string(),
+            path: "/api/me/presence".to_string(),
+            query: String::new(),
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                format!("Bearer {valid_token}"),
+            )]),
+            body: Vec::new(),
+            peer_addr: "127.0.0.1:1".parse().expect("address"),
+        };
+        assert_eq!(bearer_rpc_token_hash(&request), Some(expected_hash));
+
+        let bad_scheme = Request {
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                format!("Basic {valid_token}"),
+            )]),
+            ..request
+        };
+        assert_eq!(bearer_rpc_token_hash(&bad_scheme), None);
     }
 }

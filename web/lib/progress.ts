@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getProgress, saveProgress } from "@/lib/account";
+import { clearPresence, getProgress, saveProgress, updatePresence } from "@/lib/account";
 import type { FilmRef, ProgressEntry } from "@/lib/account";
 import { useAuth } from "@/context/AuthContext";
 
@@ -152,7 +152,7 @@ export function useWatchProgress(
 ): {
   ready: boolean;
   startAt: number | undefined;
-  report(position: number, duration: number, urgent?: boolean): void;
+  report(position: number, duration: number, urgent?: boolean, playing?: boolean): void;
 } {
   const { user, loading: authLoading } = useAuth();
   // The saved position belongs to one account (or the browser), film and episode. Readiness
@@ -164,6 +164,13 @@ export function useWatchProgress(
   const pendingRef = useRef<ProgressEntry | undefined>(undefined);
   const lastWriteRef = useRef(0);
   const writeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPresenceRef = useRef<{
+    at: number;
+    playing: boolean;
+    filmId: string;
+    episodeSlug: string;
+  } | null>(null);
+  const presenceClosedRef = useRef(false);
   const currentRef = useRef({ film, episode, user });
   currentRef.current = { film, episode, user };
 
@@ -231,7 +238,7 @@ export function useWatchProgress(
   }, [flush]);
 
   const report = useCallback(
-    (position: number, duration: number, urgent = false) => {
+    (position: number, duration: number, urgent = false, playing?: boolean) => {
       const current = currentRef.current;
       if (!current.film || !current.episode || !Number.isFinite(position)) return;
       const entry: ProgressEntry = {
@@ -244,33 +251,92 @@ export function useWatchProgress(
       writeLive(current.user ? String(current.user.id) : "local", entry);
       pendingRef.current = entry;
       if (urgent) {
-        if (writeTimerRef.current) clearTimeout(writeTimerRef.current);
-        writeTimerRef.current = null;
+        if (writeTimerRef.current !== null) {
+          clearTimeout(writeTimerRef.current);
+          writeTimerRef.current = null;
+        }
         void flush(true);
       } else {
         scheduleFlush();
+      }
+
+      if (current.user && !presenceClosedRef.current) {
+        const isPlaying = playing ?? true;
+        const now = Date.now();
+        const prev = lastPresenceRef.current;
+        const episodeChanged =
+          !prev || prev.filmId !== current.film.id || prev.episodeSlug !== current.episode.slug;
+        const playingFlipped = prev !== null && prev.playing !== isPlaying;
+        const due = !prev || now - prev.at >= 10000;
+        if (urgent || playingFlipped || episodeChanged || due) {
+          lastPresenceRef.current = {
+            at: now,
+            playing: isPlaying,
+            filmId: current.film.id,
+            episodeSlug: current.episode.slug,
+          };
+          void updatePresence(
+            {
+              film_id: current.film.id,
+              film_title: current.film.title,
+              film_poster: current.film.poster || current.film.banner || "",
+              episode_slug: current.episode.slug,
+              episode_name: current.episode.name,
+              position: entry.position,
+              duration: entry.duration,
+              playing: isPlaying,
+            },
+            urgent,
+          ).catch(() => undefined);
+        }
       }
     },
     [flush, scheduleFlush],
   );
 
   useEffect(() => {
+    presenceClosedRef.current = false;
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        if (writeTimerRef.current) clearTimeout(writeTimerRef.current);
-        writeTimerRef.current = null;
+        if (writeTimerRef.current !== null) {
+          clearTimeout(writeTimerRef.current);
+          writeTimerRef.current = null;
+        }
         void flush(true);
       }
     };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      if (writeTimerRef.current) clearTimeout(writeTimerRef.current);
-      writeTimerRef.current = null;
+    const onPageHide = () => {
+      presenceClosedRef.current = true;
+      if (writeTimerRef.current !== null) {
+        clearTimeout(writeTimerRef.current);
+        writeTimerRef.current = null;
+      }
       void flush(true);
+      if (currentRef.current.user) {
+        void clearPresence(true).catch(() => undefined);
+      }
+    };
+    const onPageShow = () => {
+      presenceClosedRef.current = false;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      presenceClosedRef.current = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      if (writeTimerRef.current !== null) {
+        clearTimeout(writeTimerRef.current);
+        writeTimerRef.current = null;
+      }
+      void flush(true);
+      if (currentRef.current.user) {
+        void clearPresence(true).catch(() => undefined);
+      }
     };
   }, [flush]);
-
   const ready = key !== null && loaded?.key === key;
   return { ready, startAt: ready ? loaded.startAt : undefined, report };
 }

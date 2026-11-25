@@ -1,9 +1,17 @@
-import { useForm } from "react-hook-form";
+import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
+import { useRouter } from "next/router";
+import { useForm } from "react-hook-form";
 import { toast } from "react-hot-toast";
 import { useAuth } from "@/context/AuthContext";
-import { AccountError, accountErrorMessage, login } from "@/lib/account";
-
+import {
+  AccountError,
+  accountErrorMessage,
+  discordAuthUrl,
+  getDiscordStatus,
+  login,
+} from "@/lib/account";
+import type { DiscordStatus } from "@/lib/account";
 interface LoginFields {
   username: string;
   password: string;
@@ -15,7 +23,9 @@ interface LoginProps {
 }
 
 export default function LoginForm({ closeAuth, onRegister }: LoginProps): ReactElement {
+  const router = useRouter();
   const { setUser } = useAuth();
+  const [discordStatus, setDiscordStatus] = useState<DiscordStatus | null>(null);
   const {
     register: field,
     handleSubmit,
@@ -23,6 +33,19 @@ export default function LoginForm({ closeAuth, onRegister }: LoginProps): ReactE
     formState: { errors, isSubmitting },
   } = useForm<LoginFields>();
 
+  useEffect(() => {
+    let active = true;
+    void getDiscordStatus()
+      .then((status) => {
+        if (active) setDiscordStatus(status);
+      })
+      .catch(() => {
+        if (active) setDiscordStatus({ enabled: false, client_id: null });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const onSubmit = async (data: LoginFields) => {
     try {
       const user = await login(data.username, data.password);
@@ -92,6 +115,37 @@ export default function LoginForm({ closeAuth, onRegister }: LoginProps): ReactE
           {isSubmitting ? "Đang đăng nhập..." : "Đăng nhập"}
         </button>
       </form>
+      <div className="flex items-center gap-3 my-5">
+        <span className="h-px flex-1 bg-white/10" />
+        <span className="text-xs text-gray-400">hoặc</span>
+        <span className="h-px flex-1 bg-white/10" />
+      </div>
+      {discordStatus?.enabled ? (
+        <a
+          href={discordAuthUrl("login", router.asPath || "/")}
+          className="flex w-full items-center justify-center gap-2.5 rounded-lg bg-[#5865F2] px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#4752C4]"
+        >
+          <i className="fa-brands fa-discord text-base" aria-hidden="true" />
+          <span>Tiếp tục với Discord</span>
+        </a>
+      ) : (
+        <div>
+          <button
+            type="button"
+            disabled
+            className="flex w-full cursor-not-allowed items-center justify-center gap-2.5 rounded-lg bg-[#5865F2]/40 px-4 py-3 text-sm font-semibold text-white/60"
+          >
+            <i className="fa-brands fa-discord text-base" aria-hidden="true" />
+            <span>Tiếp tục với Discord</span>
+          </button>
+          {discordStatus !== null && (
+            <p className="mt-2 text-center text-xs text-gray-400">
+              Đăng nhập Discord chưa được cấu hình trên máy chủ (cần DISCORD_CLIENT_ID /
+              DISCORD_CLIENT_SECRET)
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
