@@ -978,16 +978,7 @@ pub fn fetch_anime_detail(slug_or_url: &str) -> Result<Value, String> {
         }
     }
 
-    let initial_player_url = if let Some(pos) = watch_html.find("stream.googleapiscdn.com") {
-        let start = watch_html[..pos].rfind("https:").unwrap_or(pos);
-        let slice = &watch_html[start..];
-        let end = slice
-            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r'))
-            .unwrap_or(slice.len());
-        Some(slice[..end].replace("\\/", "/"))
-    } else {
-        None
-    };
+    let initial_player_url = crate::du_player_in_watch_page(&watch_html).map(|player| player.url());
 
     Ok(json!({
         "success": true,

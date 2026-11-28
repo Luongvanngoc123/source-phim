@@ -26,7 +26,7 @@ On `.../xem-phim.html` or `.../tap-XX-<episodeId>.html`, the server renders inli
     "_fxStatus": 1,
     "success": 1,
     "title": "AnimeVsub",
-    "link": "https://stream.googleapiscdn.com/player/<hex>?nextName=02&nextUrl=...",
+    "link": "https://storage.googleapiscdn.com/player/<hex>?nextName=02&nextUrl=...",
     "playTech": "iframe",
     "img": "https://cdn.animevietsub.bid/data/banner/...",
     "episode_id": 115975
@@ -42,7 +42,7 @@ On `.../xem-phim.html` or `.../tap-XX-<episodeId>.html`, the server renders inli
 | Operation | Source | Method & URL | Form Parameters | Observed / Client-Expected Response |
 |---|---|---|---|---|
 | Load backup server buttons | `pl.watchbk2.js` (`LoadLinksBackup`) | `POST /ajax/player` | `episodeId=<id>&backup=1` | JSON `{ success: 1, html: "<a class=\"btn3dsv\" data-id=\"0\" data-play=\"api\" data-href=\"...\">DU</a>..." }` |
-| Select backup server | `pl.watchbk2.js` (`#links-backup a`) | `POST /ajax/player` | `link=<data-href>&play=<data-play>&id=<data-id>&backuplinks=1` | JSON `{ _fxStatus, success, title, link, playTech }` (for `DU` `id=0`, observed `playTech: "iframe"`, `link: "https://stream.googleapiscdn.com/player/..."`; clicking `HDX(ADS)` `id=3` rendered `<iframe src="https://abyssplayer.com/nJ2aZEsPe">`) |
+| Select backup server | `pl.watchbk2.js` (`#links-backup a`) | `POST /ajax/player` | `link=<data-href>&play=<data-play>&id=<data-id>&backuplinks=1` | JSON `{ _fxStatus, success, title, link, playTech }` (for `DU` `id=0`, observed on 2026-11-28 `playTech: "iframe"`, `link: "https://storage.googleapiscdn.com/player/<hex>"`, previously `stream.googleapiscdn.com`; clicking `HDX(ADS)` `id=3` rendered `<iframe src="https://abyssplayer.com/nJ2aZEsPe">`) |
 | Switch episode / fallback load | `pl.watchbk2.js` (`AnimeVsub`) | `POST /ajax/player` | `link=<epHash>&id=<filmID>` | JSON `{ success, playTech, link }` (`playTech` in `"api" \| "all" \| "embed" \| "iframe"`) |
 | Reload server list | `pl.watchbk2.js` (`#reload-list-server`) | `POST /ajax/player` | `filmLoadserver=1&filmId=<filmID>` | JSON `{ _fxStatus, ... }` |
 | Episode notice message | `pl.watchbk2.js` (`PLTV.Player`) | `POST /ajax/all` | `EpisodeMess=1&EpisodeID=<episodeId>` | `0` or HTML notice string |
@@ -51,8 +51,8 @@ Also present in `pl.watchbk2.js`: `PLTV.output(h)` / `PLTV.decode(key)` for unsc
 
 ### 2.3 Observed Limitations & Access Blocks for Non-Browser Usage
 1. **Initial HTTP `403` JS redirect on `animevietsub.bid`:** In both the homepage and watch-page browser captures, the first `GET` request returned `HTTP 403` containing `<script>window.location.href = "/";</script>` plus Cloudflare Rocket Loader / beacon scripts before succeeding with `HTTP 200` on reload.
-2. **Player returns third-party embed iframes, not raw video streams:** For episode `115975`, both `window.PLAYER_DATA` and `POST /ajax/player` (`DU`, `id=0`) returned `playTech: "iframe"` pointing to `https://stream.googleapiscdn.com/player/<hash>`, and `HDX(ADS)` (`id=3`) embedded `https://abyssplayer.com/<id>`.
-3. **`stream.googleapiscdn.com` returned `HTTP 403` (`net::ERR_BLOCKED_BY_RESPONSE`):** Even inside the captured browser scenario, requests to `https://stream.googleapiscdn.com/player/...` failed with `403`, so raw `.m3u8`/`.mp4` media URLs from that downstream player host were not exposed and are gated.
+2. **Player returns third-party embed iframes, not raw video streams:** For episode `115975`, both `window.PLAYER_DATA` and `POST /ajax/player` (`DU`, `id=0`) returned `playTech: "iframe"` pointing to `https://storage.googleapiscdn.com/player/<hash>` (until late 2026-11 `https://stream.googleapiscdn.com/player/<hash>`), and `HDX(ADS)` (`id=3`) embedded `https://abyssplayer.com/<id>`.
+3. **The DU player host moves:** `stream.googleapiscdn.com` once answered `HTTP 403` (`net::ERR_BLOCKED_BY_RESPONSE`) inside a captured browser scenario, and from 2026-11-25 Cloudflare `522`/`523` everywhere. On 2026-11-28 the site named `storage.googleapiscdn.com` instead; its `/player/<id>`, `/playlist/<id>/playlist.m3u8` (`X-Envelope`) and `/seg-key/...` answer plain HTTP clients with `200` and the same 2-layer protocol as before (README "Cơ chế giải mã 2 lớp"). The engine therefore reads the host from `window.PLAYER_DATA.link` rather than assuming one.
 
 ## 3. Site & Community AJAX + WebSocket APIs
 

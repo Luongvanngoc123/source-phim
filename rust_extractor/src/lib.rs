@@ -10,7 +10,7 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod abyss;
@@ -73,15 +73,18 @@ fn host_from_env(var: &str) -> Option<String> {
         .trim_start_matches("http://")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    let is_host_name = !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
-    if !is_host_name {
+    if !is_host_name(&host) {
         eprintln!("[WARN] Ignoring {var}={raw:?}: not a host name");
         return None;
     }
     Some(host)
+}
+
+fn is_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
 }
 
 /// Host of the upstream site: `AVS_PARENT_HOST`, else [`DEFAULT_PARENT_HOST`].
@@ -92,6 +95,59 @@ pub fn parent_host() -> &'static str {
 /// Host that serves posters and banners: `AVS_CDN_HOST`, else `cdn.<parent host>`.
 pub fn cdn_host() -> &'static str {
     &CDN_HOST
+}
+
+/// DU player host used until a watch page names the current one.
+///
+/// The site moved DU from `stream.googleapiscdn.com` (Cloudflare 522/523 everywhere since
+/// 2026-11-25) to this host; the protocol behind it did not change.
+pub const DEFAULT_DU_HOST: &str = "storage.googleapiscdn.com";
+
+/// DU host named by the latest watch page the engine read; empty until one is read.
+static DU_HOST: RwLock<String> = RwLock::new(String::new());
+
+/// Host DU serves player pages from: the one the site named last, else [`DEFAULT_DU_HOST`].
+pub fn du_host() -> String {
+    let learned = DU_HOST.read().unwrap();
+    if learned.is_empty() {
+        DEFAULT_DU_HOST.to_string()
+    } else {
+        learned.clone()
+    }
+}
+
+fn is_player_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// One episode on DU: its player page is `https://<host>/player/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuPlayer {
+    pub host: String,
+    pub id: String,
+}
+
+impl DuPlayer {
+    /// Read `https://<host>/player/<64 hex>[?…|#…]`. Another scheme, a port, credentials,
+    /// another path or an id of another shape is not a DU player link.
+    pub fn parse(url: &str) -> Option<Self> {
+        let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+        let id = path.strip_prefix("player/")?.split(['?', '#']).next()?;
+        let host = host.to_ascii_lowercase();
+        let plain_host = is_host_name(&host) && host.contains('.') && host.split('.').all(|label| !label.is_empty());
+        (plain_host && is_player_id(id)).then(|| Self { host, id: id.to_string() })
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://{}/player/{}", self.host, self.id)
+    }
+}
+
+/// The DU player a watch page plays: the `link` of its `window.PLAYER_DATA`.
+pub(crate) fn du_player_in_watch_page(html: &str) -> Option<DuPlayer> {
+    let player_data = &html[html.find("window.PLAYER_DATA")?..];
+    let link = extract_between(player_data, "\"link\":\"", "\"")?;
+    DuPlayer::parse(&link.replace("\\/", "/"))
 }
 
 #[derive(Debug, Clone)]
@@ -413,18 +469,22 @@ pub(crate) fn watch_page_on(host: &str, input: &str) -> Result<WatchPage, String
     }
 }
 
-/// Resolve either a 64-char hex player ID, a `stream.googleapiscdn.com/player/<id>` URL,
-/// or an `animevietsub.*` watch page URL into a canonical `https://stream.googleapiscdn.com/player/<id>` URL.
-pub fn resolve_player_url(input: &str) -> Result<String, String> {
+/// Resolve a 64-char hex player ID, a DU player link, or an `animevietsub.*` watch page URL
+/// into the DU player that serves it.
+///
+/// Only a watch page fetched from the site may name the DU host. A player ID or a player link
+/// from a caller keeps just its ID and is opened on [`du_host`], so no API caller can make the
+/// engine fetch a host of their choosing.
+pub fn resolve_player_url(input: &str) -> Result<DuPlayer, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("BAD_REQUEST: Missing or empty url/id parameter".into());
     }
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(format!("https://stream.googleapiscdn.com/player/{trimmed}"));
+    if is_player_id(trimmed) {
+        return Ok(DuPlayer { host: du_host(), id: trimmed.to_string() });
     }
-    if trimmed.starts_with("https://stream.googleapiscdn.com/player/") {
-        return Ok(trimmed.to_string());
+    if let Some(player) = DuPlayer::parse(trimmed) {
+        return Ok(DuPlayer { host: du_host(), ..player });
     }
 
     let page = watch_page_on(parent_host(), trimmed)?;
@@ -445,21 +505,14 @@ pub fn resolve_player_url(input: &str) -> Result<String, String> {
         }
     }
 
-    let normalized_html = html.replace("\\/", "/");
-    if let Some(pos) = normalized_html.find("https://stream.googleapiscdn.com/player/") {
-        let slice = &normalized_html[pos..];
-        let end = slice
-            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r'))
-            .unwrap_or(slice.len());
-        let raw_url = &slice[..end];
-        return Ok(raw_url.to_string());
-    }
-
-    Err("NO_SOURCE: Không tìm thấy nguồn phát DU cho tập phim này".into())
+    let player = du_player_in_watch_page(&html)
+        .ok_or_else(|| "NO_SOURCE: Không tìm thấy nguồn phát DU cho tập phim này".to_string())?;
+    DU_HOST.write().unwrap().clone_from(&player.host);
+    Ok(player)
 }
 
-/// Full end-to-end extraction from `https://stream.googleapiscdn.com/player/<id>`
-/// (or a 64-hex player ID / watch URL) to a self-contained `.m3u8` pointing directly to `lh3.googleusercontent.com`.
+/// Full end-to-end extraction from a DU player (`https://<du host>/player/<id>`, a 64-hex
+/// player ID or a watch URL) to a self-contained `.m3u8` pointing directly to `lh3.googleusercontent.com`.
 pub fn build_direct_cdn_m3u8(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, String> {
     let result = extract_du(player_input, inline_key);
     match &result {
@@ -473,8 +526,9 @@ pub fn build_direct_cdn_m3u8(player_input: &str, inline_key: bool) -> Result<Dir
 }
 
 fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, String> {
-    let resolved_url = resolve_player_url(player_input)?;
-    let player_url = resolved_url.as_str();
+    let player = resolve_player_url(player_input)?;
+    let player_url = player.url();
+    let origin = format!("https://{}", player.host);
     let agent = ureq::AgentBuilder::new()
         .user_agent(DEFAULT_UA)
         .timeout_connect(Duration::from_secs(5))
@@ -483,7 +537,7 @@ fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, 
 
     // 1. Fetch Player HTML
     let html = match agent
-        .get(player_url)
+        .get(&player_url)
         .set("Referer", &format!("https://{}/", parent_host()))
         .call()
     {
@@ -510,7 +564,7 @@ fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, 
 
     // 2. Fetch Carrier Playlist + X-Envelope
     let pl_url = format!(
-        "https://stream.googleapiscdn.com/playlist/{}/playlist.m3u8?token={}&fc={}",
+        "{origin}/playlist/{}/playlist.m3u8?token={}&fc={}",
         player_id,
         url_encode(&avs_token),
         url_encode(&fc)
@@ -518,8 +572,8 @@ fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, 
 
     let pl_resp = match agent
         .get(&pl_url)
-        .set("Referer", player_url)
-        .set("Origin", "https://stream.googleapiscdn.com")
+        .set("Referer", &player_url)
+        .set("Origin", &origin)
         .call()
     {
         Ok(resp) => resp,
@@ -603,7 +657,7 @@ fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, 
         if trimmed.starts_with("#EXT-X-KEY:") && inline_key {
             if let Some(uri) = extract_between(trimmed, "URI=\"", "\"") {
                 let full_key_url = if uri.starts_with('/') {
-                    format!("https://stream.googleapiscdn.com{uri}")
+                    format!("{origin}{uri}")
                 } else {
                     uri.to_string()
                 };
@@ -611,8 +665,8 @@ fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, 
                 let mut key_bytes = Vec::with_capacity(16);
                 agent
                     .get(&full_key_url)
-                    .set("Referer", player_url)
-                    .set("Origin", "https://stream.googleapiscdn.com")
+                    .set("Referer", &player_url)
+                    .set("Origin", &origin)
                     .call()
                     .map_err(|e| du_request_error("seg-key", e))?
                     .into_reader()
@@ -747,12 +801,77 @@ mod tests {
         }
     }
 
-    #[test]
-    fn player_ids_and_player_urls_need_no_site_lookup() {
-        let id = "225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06";
-        let url = format!("https://stream.googleapiscdn.com/player/{id}");
+    const PLAYER_ID: &str = "225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06";
 
-        assert_eq!(resolve_player_url(id).unwrap(), url);
-        assert_eq!(resolve_player_url(&url).unwrap(), url);
+    #[test]
+    fn player_ids_and_player_links_open_on_the_current_du_host_without_a_site_lookup() {
+        let url = format!("https://{DEFAULT_DU_HOST}/player/{PLAYER_ID}");
+        for input in [
+            PLAYER_ID.to_string(),
+            format!("https://stream.googleapiscdn.com/player/{PLAYER_ID}"),
+            format!("https://storage.googleapiscdn.com/player/{PLAYER_ID}?nextName=02"),
+            // A caller-supplied host is never fetched; only the id is kept.
+            format!("https://evil.example/player/{PLAYER_ID}#x"),
+        ] {
+            assert_eq!(resolve_player_url(&input).unwrap().url(), url, "{input}");
+        }
+    }
+
+    /// `window.PLAYER_DATA` of `animevietsub.zone/phim/black-clover-2nd-season-a6073/tap-01-115975.html`
+    /// as served on 2026-11-28.
+    #[test]
+    fn du_player_comes_from_the_watch_pages_player_data() {
+        let html = r#"<script>window.PLAYER_DATA = {"_fxStatus":1,"success":1,"title":"AnimeVsub","link":"https:\/\/storage.googleapiscdn.com\/player\/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06?nextName=02&nextUrl=https%3A%2F%2Fanimevietsub.zone%2Fphim%2Fblack-clover-2nd-season-a6073%2Ftap-02-116047.html","playTech":"iframe","img":"https:\/\/cdn.animevietsub.zone\/data\/banner\/animevsub-EeWIbsIjhS.jpg","episode_id":"115975"};</script>"#;
+        assert_eq!(
+            du_player_in_watch_page(html),
+            Some(DuPlayer { host: "storage.googleapiscdn.com".into(), id: PLAYER_ID.into() })
+        );
+        let hdx = r#"window.PLAYER_DATA = {"link":"https:\/\/abyssplayer.com\/nJ2aZEsPe","playTech":"iframe"};"#;
+        assert_eq!(du_player_in_watch_page(hdx), None);
+    }
+
+    #[test]
+    fn links_that_are_not_du_player_links_are_refused() {
+        for url in [
+            format!("http://storage.googleapiscdn.com/player/{PLAYER_ID}"),
+            format!("https://storage.googleapiscdn.com:8443/player/{PLAYER_ID}"),
+            format!("https://user@storage.googleapiscdn.com/player/{PLAYER_ID}"),
+            format!("https://localhost/player/{PLAYER_ID}"),
+            format!("https://.googleapiscdn.com/player/{PLAYER_ID}"),
+            format!("https://storage.googleapiscdn.com/playlist/{PLAYER_ID}"),
+            format!("https://storage.googleapiscdn.com/player/{PLAYER_ID}/x"),
+            "https://storage.googleapiscdn.com/player/abc".to_string(),
+        ] {
+            assert_eq!(DuPlayer::parse(&url), None, "{url}");
+        }
+    }
+
+    /// One DU session captured from `storage.googleapiscdn.com` on 2026-11-28 for player
+    /// `225a9b1c…5a06`: the player page's `avsToken`, the playlist's `X-Envelope`, and the
+    /// first `/hls/` placeholder, which decrypts to the segment `lh3.googleusercontent.com` served.
+    #[test]
+    fn real_du_session_decrypts_to_the_google_cdn_segment() {
+        let avs_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhdnMtdXNlciIsImlzcyI6ImF2cy1hdXRoIiwiaWF0IjoxNzk1ODc1NjQyLCJleHAiOjE3OTU4ODI4NDIsImp0aSI6ImY4MDFlNjNlZmUyZTc1N2NmNGRlNmVhNGNjYzkwZmMyYTZhZjRiMjhiOGY2MTNkODFmODQ0MWMyZTU0MzhhMTMyYWFmYjkxNzEwNzg5NGJjYmU2OWMxZjg3NDY3NmFhMmYxYjE2M2U1NmQzOTVmNWE5NmEzZDIyNTczZjc0YTljIn0.YlOczScxE3nLN8gMb2dVhNsqJMm3bxy-VLZ2Zo-NdNE";
+        let session_key = extract_session_key(avs_token).unwrap();
+        assert_eq!(session_key, "816eee5c4ee4c9f26fb88638f41253a3af97084ce91847a21135d9fa632537ac");
+
+        let env = unpack_envelope("VVNESwEArXsiY24iOiJnc3BLRlpLNW55OFcwYzRpT3hNM3lnIiwic2siOiJTYkVmVXNpSmlReXF4NndDZ3JvbDhEYXV0eGRVWVE4cXdYbGQwYUljMEk4IiwidHMiOiIxNzk1ODc1NjQyIiwidWlkIjoiZjBlM2YyNzdmZDZhY2MwY2FhNDJiZjFkMTg0Y2U0ODEyYWIxMTc5YmI2Y2Y3NjZhZmI2ZTYzNTU5YWQyN2Y0OSJ9JUTXXw").unwrap();
+        assert_eq!(env.cn, "gspKFZK5ny8W0c4iOxM3yg");
+        assert_eq!(env.sk, "SbEfUsiJiQyqx6wCgrol8DautxdUYQ8qwXld0aIc0I8");
+        assert_eq!(env.ts, "1795875642");
+        assert_eq!(env.uid, "f0e3f277fd6acc0caa42bf1d184ce4812ab1179bb6cf766afb6e63559ad27f49");
+
+        let url = decrypt_g6_segment_url(
+            &session_key,
+            "6ac11d937b03f503c2dc6650",
+            0,
+            "kPb1k38b1NuK_Ui6qgKQ2P3KYLJFh1COajjoaS9Gkz4ZFFoJP6gijA32EYfC7wehfAe6qn1HUul269_GgqAPBfP5RAYdhjdFLnJxCSgqtqgZO5EsjcphfEm32xMerFJm4Re6SIJweVL24HQSVLWF8Q_IuvNP8YmrJ43nmYsmW0FwYb0uLrCANGT3Si9-Ueo7ma4xO79O8fwzp9VBfG3K",
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://lh3.googleusercontent.com/Oanr6F5YRRjPz2MarDUn3IkeLHNsqeC1IB1ZDIANTJ-bCZ2ln2eET2DzX7jCHZmcB8VZBy85bXthS4MPVnvn2yNx2bnE8clv3ZBotvdZme7Z17bF6UEf0-uhnbs=d"
+        );
     }
 }

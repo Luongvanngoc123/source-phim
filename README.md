@@ -1,13 +1,13 @@
 # AnimeVietSub Direct-CDN HLS Extractor (Rust & Python)
 
-Bộ công cụ giải mã tĩnh 2 lớp mật mã của player `stream.googleapiscdn.com` (`AnimeVietSub`) để xuất ra file HLS Playlist (`.m3u8`) chuẩn quốc tế trỏ thẳng về **Google CDN (`lh3.googleusercontent.com`)** kèm khóa `#EXT-X-KEY` (AES-128) nhúng trực tiếp dạng `data:application/octet-stream;base64,...`.
+Bộ công cụ giải mã tĩnh 2 lớp mật mã của player DU (`storage.googleapiscdn.com`, trước đây `stream.googleapiscdn.com`) của `AnimeVietSub` để xuất ra file HLS Playlist (`.m3u8`) chuẩn quốc tế trỏ thẳng về **Google CDN (`lh3.googleusercontent.com`)** kèm khóa `#EXT-X-KEY` (AES-128) nhúng trực tiếp dạng `data:application/octet-stream;base64,...`.
 
 ## Ưu điểm kiến trúc
 
 - **0 Server Video Bandwidth:** Máy chủ của bạn không phải làm proxy tải video. Trình duyệt của người xem tự động kéo trực tiếp từng phân đoạn video (1080p) từ máy chủ Google (`lh3.googleusercontent.com`).
 - **Siêu nhẹ RAM & CPU (< 5 MB RAM, ~15ms CPU):** Không dùng trình duyệt ngầm (Headless Chrome / Puppeteer / Playwright). Toàn bộ quá trình giải mã chạy bằng thuật toán mật mã thuần (`HMAC-SHA256`, `AES-256-GCM`, `AES-256-CTR`, `LCG`, `FNV-1a + xorshift32`).
 - **Bypass Cloudflare 403:** Bản Rust sử dụng `ureq` + `rustls` (`ring`) tương thích TLS fingerprint, vượt thẳng lớp chặn `403` mà không cần cookie trình duyệt.
-- **Độc lập hoàn toàn ở phía Client:** File `.m3u8` đầu ra (~64 KB) không còn bất kỳ kết nối nào tới `stream.googleapiscdn.com` hay `animevietsub.bid`.
+- **Độc lập hoàn toàn ở phía Client:** File `.m3u8` đầu ra (~64 KB) không còn bất kỳ kết nối nào tới host player DU hay trang `animevietsub.*`.
 
 ---
 
@@ -38,10 +38,11 @@ Bộ công cụ giải mã tĩnh 2 lớp mật mã của player `stream.googleap
 ## Cơ chế giải mã 2 lớp (Reverse Engineered Protocol)
 
 1. **Trích xuất thông tin phiên từ `/player/<id>`:**
-   - Gửi `GET https://stream.googleapiscdn.com/player/<id>` với `Referer: https://animevietsub.bid/`.
+   - Host player DU lấy từ chính trang tập phim (`window.PLAYER_DATA.link`, ví dụ `https://storage.googleapiscdn.com/player/<id>`); site đổi host này khi host cũ chết (`stream.googleapiscdn.com` trả Cloudflare 522/523 từ 25/11/2026, site chuyển sang `storage.googleapiscdn.com`, giao thức không đổi — đo ngày 28/11/2026). Engine nhớ host trang tập phim nêu gần nhất; mã player 64 hex hay link `/player/<id>` do người gọi API gửi chỉ được lấy mã, rồi mở trên host đó (mặc định `storage.googleapiscdn.com`), nên engine không bao giờ tải host do người gọi tự chọn.
+   - Gửi `GET https://<host DU>/player/<id>` với `Referer: https://animevietsub.zone/`.
    - Lấy `id` và `avsToken` (JWT). Trích xuất `sessionKey` (64 ký tự hex) bằng cách lấy các ký tự ở vị trí lẻ `jti[1::2]` trong payload của JWT.
 2. **Giải mã Lớp 1 — Carrier M3U8 (`X-Envelope` + `LCG` + `AES-256-GCM` + `FNV-1a/xorshift32`):**
-   - Gửi `GET /playlist/<id>/playlist.m3u8?token=<avsToken>&fc=YW5pbWV2aWV0c3ViLmJpZA==` (`fc = btoa("animevietsub.bid")`).
+   - Gửi `GET https://<host DU>/playlist/<id>/playlist.m3u8?token=<avsToken>&fc=<btoa(host trang)>` (`fc = btoa("animevietsub.zone")`), kèm `Origin: https://<host DU>`.
    - Đọc header `X-Envelope` (cấu trúc nhị phân `USDK\x01` + 2-byte độ dài big-endian + JSON `{cn, sk, ts, uid}`).
    - Ghép toàn bộ chuỗi query `_t=...` từ các URL giả `segXXX.html`, đảo hoán vị ký tự bằng bộ sinh `LCG` (`seed = parseInt(sk[:8], 16) >>> 0`).
    - Giải mã `AES-256-GCM` với:
@@ -54,7 +55,7 @@ Bộ công cụ giải mã tĩnh 2 lớp mật mã của player `stream.googleap
      - `Counter = (seq as u128).to_be_bytes()` (16 bytes big-endian)
    - Kết quả thu được là link trực tiếp trên Google CDN: `https://lh3.googleusercontent.com/...=d`.
 4. **Nhúng khóa `#EXT-X-KEY` (AES-128) trực tiếp vào `.m3u8`:**
-   - Tải các khóa 16-byte từ `/seg-key/...` một lần duy nhất trên Backend và nhúng thẳng vào `.m3u8` dưới dạng `URI="data:application/octet-stream;base64,..."`.
+   - Tải các khóa 16-byte từ `/seg-key/...` (trên host DU) một lần duy nhất trên Backend và nhúng thẳng vào `.m3u8` dưới dạng `URI="data:application/octet-stream;base64,..."`.
 
 ---
 
@@ -142,7 +143,7 @@ Trình duyệt gọi `/api/...` cùng origin cho anime và tài khoản. Ảnh p
 Trình phát là [ArtPlayer](https://artplayer.org) (giấy phép MIT) phát HLS bằng `hls.js`, giao diện tiếng Việt: lùi/tiến 10 giây, tập sau, tốc độ phát, hình trong hình, toàn màn hình, phím tắt (Space, ←, →, F, M), chạm hai lần để tua trên điện thoại, và nhớ vị trí đang xem.
 
 - **Anime:** trình phát hỏi `/api/stream?url=<watch_url>` nên phát gì.
-  - **DU** (máy chủ chính): playlist lấy từ `/api/playlist.m3u8`; mỗi segment trên `googleusercontent.com` được tải nguyên file rồi cắt bỏ 128 byte đầu (không gửi header `Range`, nên không phát sinh preflight CORS). Từ 25/11/2026 host `stream.googleapiscdn.com` trả Cloudflare challenge cho engine (nơi khác thì 522), nên engine chỉ đợi DU tối đa 10 giây, và khi DU lỗi thì không gọi lại trong 5 phút (`du_down_for_seconds` trong `/health`).
+  - **DU** (máy chủ chính): playlist lấy từ `/api/playlist.m3u8`; mỗi segment trên `googleusercontent.com` được tải nguyên file rồi cắt bỏ 128 byte đầu (không gửi header `Range`, nên không phát sinh preflight CORS). Từ 25/11/2026 host cũ `stream.googleapiscdn.com` trả Cloudflare challenge cho engine (nơi khác thì 522/523) và mọi tập rơi về HDX; ngày 28/11/2026 site đã chuyển DU sang `storage.googleapiscdn.com` nên engine giờ đọc host DU từ `window.PLAYER_DATA.link` của trang tập phim. Engine chỉ đợi DU tối đa 10 giây, và khi DU lỗi thì không gọi lại trong 5 phút (`du_down_for_seconds` trong `/health`).
   - **HDX** (máy chủ dự phòng của chính tập đó, do Abyss host): `rust_extractor/src/abyss.rs` lấy danh sách server qua `/ajax/player`, mở trang player trên `player.abyssplayer.com` (vì nhiều mạng Việt Nam chặn `abyssplayer.com`), giải mã `datas` → các file MP4 480p/720p/1080p. Abyss lưu phim theo hai kiểu:
     - **Kiểu cũ (file nguyên khối):** mỗi độ phân giải là một file, cắt thành nhiều phần, phần thứ i ở URL thêm số i, 64 KiB đầu bị xáo (AES-256-CTR, khóa = MD5 tên file). Trình duyệt đọc thẳng qua service worker `web/public/hdx-sw.js` (gửi referrer chứa `abyssplayer.com` để qua kiểm tra hotlink, tự giải mã 64 KiB đầu). **Video đi thẳng từ máy lưu trữ, không qua máy chủ.** Trình duyệt không có service worker thì không phát được kiểu này.
     - **Kiểu mới (`/sora/`):** nguồn chỉ cho host + id; mỗi phần lấy từ `https://<host>/sora/<size>/<token>`, `token` = đường dẫn phần mã hoá AES-CTR (khóa = MD5 các chữ số của size dưới dạng byte) rồi base64 hai lần. Máy lưu trữ **chỉ trả dữ liệu khi header `Origin` là `abyssplayer.com`** — trình duyệt trên site của ta không giả mạo được `Origin`, nên **engine ký token và tải `/sora/` hộ** (`GET /api/hdx`, engine không gửi `Origin`) rồi stream về trình duyệt từng phần. Kiểu này **video đi qua máy chủ** (tốn băng thông), chỉ chạy khi DU chết và tập ở kiểu mới. 1080p có thể là AV1; mặc định chọn độ phân giải cao nhất mà trình duyệt giải mã được. Kiểm thử: `cargo test` (có vector token đo từ player thật) và `cd web && node --test lib/hdxWorker.test.ts`.
@@ -264,7 +265,7 @@ File thực thi sẽ nằm tại `rust_extractor/target/release/avs_direct_m3u8`
 
 #### Chạy qua CLI
 ```bash
-./target/release/avs_direct_m3u8 "https://stream.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06" "output.m3u8"
+./target/release/avs_direct_m3u8 "https://storage.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06" "output.m3u8"
 ```
 
 Kết quả mẫu:
@@ -297,14 +298,14 @@ pip install cryptography
 
 #### Chạy qua CLI
 ```bash
-python direct_m3u8_extractor.py "https://stream.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06"
+python direct_m3u8_extractor.py "https://storage.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06"
 ```
 
 #### Nhúng vào FastAPI / Flask
 ```python
 from direct_m3u8_extractor import build_direct_cdn_m3u8
 
-data = build_direct_cdn_m3u8("https://stream.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06")
+data = build_direct_cdn_m3u8("https://storage.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06")
 m3u8_content = data["m3u8"]          # Nội dung file .m3u8
 m3u8_data_uri = data["m3u8_data_uri"] # Chuỗi data:application/vnd.apple.mpegurl;base64,...
 ```
@@ -353,6 +354,6 @@ Trên trang xem phim (`https://animevietsub.bid/phim/<slug>/tap-XX-<episodeId>.h
 - **Cách 1 (Không cần gọi AJAX):** Đọc biến inline `window.PLAYER_DATA.link` ngay trong mã HTML của trang tập phim.
 - **Cách 2 (Qua API `/ajax/player`):**
   1. Gửi `POST https://animevietsub.bid/ajax/player` với body `episodeId=<episodeId>&backup=1` để lấy danh sách nút server (`data-href`, `data-play`, `data-id`).
-  2. Gửi `POST https://animevietsub.bid/ajax/player` với body `link=<data-href>&play=api&id=0&backuplinks=1` (Server `DU`) để nhận JSON `{ "link": "https://stream.googleapiscdn.com/player/<id>", "playTech": "iframe" }`.
+  2. Gửi `POST https://animevietsub.bid/ajax/player` với body `link=<data-href>&play=api&id=0&backuplinks=1` (Server `DU`) để nhận JSON `{ "link": "https://storage.googleapiscdn.com/player/<id>", "playTech": "iframe" }` (host trong `link` là host DU hiện hành).
 
 Chi tiết đầy đủ về các endpoint khác của trang được ghi chú trong [API_SPEC.md](./API_SPEC.md).

@@ -1,6 +1,7 @@
 """
 Zero-Bandwidth / Low-RAM Direct Google CDN HLS Extractor for AnimeVietSub
-(stream.googleapiscdn.com -> lh3.googleusercontent.com direct M3U8)
+(<DU player host>/player/<id> -> lh3.googleusercontent.com direct M3U8; the host is whatever the
+site's watch page names, `storage.googleapiscdn.com` since 2026-11-28)
 
 Architecture:
 - No Headless Browser (0 Chromium/Playwright/Puppeteer processes).
@@ -31,7 +32,7 @@ DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-PARENT_HOST = "animevietsub.bid"
+PARENT_HOST = "animevietsub.zone"
 
 
 def b64url_decode(s: str) -> bytes:
@@ -144,9 +145,10 @@ def decrypt_g6_segment_url(
 
 def build_direct_cdn_m3u8(player_url: str, inline_key: bool = True) -> dict:
     """
-    Fetch and decrypt an AnimeVietSub `stream.googleapiscdn.com/player/<id>` URL
+    Fetch and decrypt an AnimeVietSub `https://<DU host>/player/<id>` URL
     into a self-contained HLS `.m3u8` pointing directly to `lh3.googleusercontent.com`.
     """
+    du_origin = "https://" + urllib.parse.urlparse(player_url).netloc
     # 1. Fetch Player HTML
     req_player = urllib.request.Request(
         player_url,
@@ -170,7 +172,7 @@ def build_direct_cdn_m3u8(player_url: str, inline_key: bool = True) -> dict:
 
     # 2. Fetch Carrier Playlist + X-Envelope
     pl_url = (
-        f"https://stream.googleapiscdn.com/playlist/{player_id}/playlist.m3u8"
+        f"{du_origin}/playlist/{player_id}/playlist.m3u8"
         f"?token={urllib.parse.quote(avs_token)}&fc={urllib.parse.quote(fc)}"
     )
     req_pl = urllib.request.Request(
@@ -178,7 +180,7 @@ def build_direct_cdn_m3u8(player_url: str, inline_key: bool = True) -> dict:
         headers={
             "User-Agent": DEFAULT_UA,
             "Referer": player_url,
-            "Origin": "https://stream.googleapiscdn.com",
+            "Origin": du_origin,
         },
     )
     with urllib.request.urlopen(req_pl) as resp_pl:
@@ -232,13 +234,13 @@ def build_direct_cdn_m3u8(player_url: str, inline_key: bool = True) -> dict:
             if km:
                 key_url = km.group(1)
                 if key_url.startswith("/"):
-                    key_url = "https://stream.googleapiscdn.com" + key_url
+                    key_url = du_origin + key_url
                 req_k = urllib.request.Request(
                     key_url,
                     headers={
                         "User-Agent": DEFAULT_UA,
                         "Referer": player_url,
-                        "Origin": "https://stream.googleapiscdn.com",
+                        "Origin": du_origin,
                     },
                 )
                 with urllib.request.urlopen(req_k) as rk:
@@ -281,7 +283,7 @@ if __name__ == "__main__":
     target = (
         sys.argv[1]
         if len(sys.argv) > 1
-        else "https://stream.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06"
+        else "https://storage.googleapiscdn.com/player/225a9b1cda0dbe429acb3283d030bba90a2195d755376c99d30fbb70c84a5a06"
     )
     res = build_direct_cdn_m3u8(target)
     out_path = r"d:\anime\animevietsub_api\direct_cdn_playlist.m3u8"

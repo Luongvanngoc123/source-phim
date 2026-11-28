@@ -967,7 +967,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </div>
     <div class="bar">
-      <input id="urlInput" value="https://animevietsub.bid/phim/black-clover-2nd-season-a6073/tap-01-115975.html" placeholder="Nhập link tập phim animevietsub.bid, stream.googleapiscdn.com/player/<id> hoặc player_id..." />
+      <input id="urlInput" value="https://animevietsub.bid/phim/black-clover-2nd-season-a6073/tap-01-115975.html" placeholder="Nhập link tập phim animevietsub.bid, storage.googleapiscdn.com/player/<id> hoặc player_id..." />
       <button onclick="playStream()">Giải mã & Phát thử</button>
     </div>
     <video id="video" controls playsinline></video>
@@ -1205,7 +1205,7 @@ const HDSD_HTML: &str = r#"<!DOCTYPE html>
         <a class="try-link" href="/api/playlist.m3u8?url=https://animevietsub.bid/phim/black-clover-2nd-season-a6073/tap-01-115975.html" target="_blank">Mở thử ↗</a>
         <span class="method">GET</span>
         <span class="url">https://cdn1.lvn123.site/api/playlist.m3u8?url=&lt;watch_url_or_player_url_or_id&gt;</span>
-        <p style="margin:6px 0 0;font-size:13.5px;">Nhận trực tiếp link tập phim (<code>watch_url</code> từ <code>/api/anime</code>), link <code>stream.googleapiscdn.com/player/&lt;id&gt;</code> hoặc mã hash 64 ký tự và trả về file <code>#EXTM3U</code> chuẩn chứa khóa AES-128 inline cùng các segment <code>https://lh3.googleusercontent.com/...=d</code>.<br/>
+        <p style="margin:6px 0 0;font-size:13.5px;">Nhận trực tiếp link tập phim (<code>watch_url</code> từ <code>/api/anime</code>), link <code>storage.googleapiscdn.com/player/&lt;id&gt;</code> (chỉ lấy mã, host DU luôn lấy từ trang tập phim) hoặc mã hash 64 ký tự và trả về file <code>#EXTM3U</code> chuẩn chứa khóa AES-128 inline cùng các segment <code>https://lh3.googleusercontent.com/...=d</code>.<br/>
         • Nếu thiếu tham số <code>url</code>/<code>id</code>: trả HTTP <code>400 Bad Request</code>.<br/>
         • Nếu link tập không tồn tại hoặc <code>episode_id</code> không thuộc về bộ phim đó: trả HTTP <code>404 Not Found</code> (<code>{"success": false, "error": "..."}</code>).</p>
       </div>
