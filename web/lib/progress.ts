@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { clearPresence, getProgress, saveProgress, updatePresence } from "@/lib/account";
 import type { FilmRef, ProgressEntry } from "@/lib/account";
 import { useAuth } from "@/context/AuthContext";
+import { setDiscordPresence } from "@/lib/discordActivity";
 
 const STORAGE_KEY = "animora_progress";
 /** The one episode being watched right now, written every second for an exact resume. */
@@ -275,19 +276,18 @@ export function useWatchProgress(
             filmId: current.film.id,
             episodeSlug: current.episode.slug,
           };
-          void updatePresence(
-            {
-              film_id: current.film.id,
-              film_title: current.film.title,
-              film_poster: current.film.poster || current.film.banner || "",
-              episode_slug: current.episode.slug,
-              episode_name: current.episode.name,
-              position: entry.position,
-              duration: entry.duration,
-              playing: isPlaying,
-            },
-            urgent,
-          ).catch(() => undefined);
+          const presence = {
+            film_id: current.film.id,
+            film_title: current.film.title,
+            film_poster: current.film.poster || current.film.banner || "",
+            episode_slug: current.episode.slug,
+            episode_name: current.episode.name,
+            position: entry.position,
+            duration: entry.duration,
+            playing: isPlaying,
+          };
+          void updatePresence(presence, urgent).catch(() => undefined);
+          setDiscordPresence(presence);
         }
       }
     },
@@ -314,6 +314,7 @@ export function useWatchProgress(
       void flush(true);
       if (currentRef.current.user) {
         void clearPresence(true).catch(() => undefined);
+        setDiscordPresence(null);
       }
     };
     const onPageShow = () => {
@@ -334,6 +335,7 @@ export function useWatchProgress(
       void flush(true);
       if (currentRef.current.user) {
         void clearPresence(true).catch(() => undefined);
+        setDiscordPresence(null);
       }
     };
   }, [flush]);

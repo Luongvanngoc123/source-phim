@@ -180,10 +180,13 @@ Tài khoản do engine quản lý, lưu trong `DATA_DIR/accounts.db` (SQLite, ch
 | `GET /api/auth/discord` / `callback` / `POST /api/auth/discord/unlink` | Đăng nhập, liên kết và hủy liên kết tài khoản Discord (OAuth2 `identify`) |
 | `GET` / `PUT` / `DELETE` `/api/me/presence` | Đọc, cập nhật và xóa trạng thái phim/tập/thời gian đang xem trực tiếp (hỗ trợ cookie phiên hoặc `Authorization: Bearer avs_rpc_...`, tự hết hạn sau 120 giây) |
 | `POST` / `DELETE` `/api/me/rpc-token` | Tạo mới hoặc thu hồi mã kết nối cá nhân cho cầu nối Discord Desktop Rich Presence |
+| `POST /api/auth/discord/activity` `{code}` | Đăng nhập bên trong Discord Activity: đổi `code` của `authorize()` lấy access token Discord (không dùng `redirect_uri`), tạo hoặc nhận tài khoản theo Discord ID, trả `access_token`, `session_token` (`avs_sess_…`) và `user`; không đặt cookie |
+| `GET /api/hdx/file?u=&s=&p=` | Phát file HDX nguyên khối qua engine cho Activity (Range, gửi `Referer` của Abyss, giải xáo 64 KiB đầu phía server); chỉ nhận host `*.sssrr.org` |
 
 - Mật khẩu được băm bằng Argon2id (19 MiB, 2 vòng) với muối ngẫu nhiên; chỉ một phép băm chạy tại một thời điểm để giới hạn RAM.
 - Phiên là 32 byte ngẫu nhiên đặt trong cookie `avs_session` (`HttpOnly`, `SameSite=Lax`, `Secure` khi đi qua HTTPS, 30 ngày); cơ sở dữ liệu chỉ giữ SHA-256 của nó.
 - Request `POST`/`PUT`/`DELETE` có header `Origin` khác `Host` bị từ chối (`403 forbidden_origin`); body phải là `application/json`. Response của các endpoint này không có header CORS và là `no-store`.
+- Ngoài cookie, mọi endpoint tài khoản nhận `Authorization: Bearer avs_sess_<token>` (cùng bảng phiên, 30 ngày). Request có Bearer thì cookie bị bỏ qua và không phải qua kiểm tra `Origin` (không có thông tin xác thực tự gửi kèm nên không có CSRF). Origin `https://<DISCORD_CLIENT_ID>.discordsays.com` của chính Activity được chấp nhận.
 - Đăng ký và đăng nhập: tối đa 10 lần mỗi phút và 60 lần mỗi giờ cho một địa chỉ IP; sai mật khẩu 5 lần liên tiếp thì tên đăng nhập đó bị khoá 5 phút. Engine lấy IP của khách từ phần tử cuối của `X-Forwarded-For` khi kết nối đến từ mạng nội bộ (Caddy).
 - Tên đăng nhập: 3-32 ký tự `A-Z a-z 0-9 _ . -`, không phân biệt hoa thường. Mật khẩu: 8-128 ký tự. Tên hiển thị: 1-40 ký tự.
 - Khách chưa đăng nhập vẫn có "Xem tiếp": tiến độ nằm trong `localStorage` của trình duyệt và được chuyển lên tài khoản ở lần đăng nhập kế tiếp.
@@ -202,6 +205,31 @@ Tài khoản do engine quản lý, lưu trong `DATA_DIR/accounts.db` (SQLite, ch
   animora_rpc.exe --server https://phim.lvn123.site --token <avs_rpc_...> --client-id <DISCORD_CLIENT_ID> --init
   ```
   Lần đầu `--init` lưu file `animora-rpc.json` cạnh file `.exe`; các lần sau chỉ cần chạy `animora_rpc.exe`.
+
+**Discord Activity (chạy Animora ngay trong Discord, không cần cài gì):** web tự nhận ra khi được Discord nạp trong iframe tại `https://<DISCORD_CLIENT_ID>.discordsays.com` với query `frame_id` (`web/lib/discordActivity.ts`), tự đăng nhập bằng tài khoản Discord đang mở Activity (Embedded App SDK 2.5.0: `authorize` với `identify` + `rpc.activities.write`, rồi `POST /api/auth/discord/activity`, rồi `authenticate`), dùng Bearer session thay cookie, và đặt Rich Presence `Watching` qua `setActivity`: tên phim, tập, poster, đồng hồ chạy theo vị trí xem, "Tạm dừng" khi dừng, "Đang chọn phim" khi rời trang xem. Discord chỉ cho khoảng 5 lần cập nhật trong 20 giây nên web gửi tối đa 1 lần mỗi 5 giây.
+
+Cài đặt trên Discord Developer Portal (cùng app với `DISCORD_CLIENT_ID`):
+
+1. **Activities → Settings:** bật Activities.
+2. **Installation:** chọn cả User Install và Guild Install.
+3. **OAuth2 → Redirects:** phải có ít nhất 1 URI (dùng luôn `https://phim.lvn123.site/api/auth/discord/callback`).
+4. **Activities → URL Mappings:** thêm đúng thứ tự dưới đây (prefix dài trước, `/` cuối cùng). Danh sách khớp với `ACTIVITY_URL_MAPPINGS`; đổi một bên thì phải đổi bên kia.
+
+| PREFIX | TARGET | Dùng cho |
+|---|---|---|
+| `/ext/lh3` | `lh3.googleusercontent.com` | Segment của DU |
+| `/ext/discordcdn` | `cdn.discordapp.com` | Avatar Discord |
+| `/ext/phimapi` | `phimapi.com` | API KKPhim |
+| `/ext/phimimg` | `phimimg.com` | Ảnh KKPhim |
+| `/ext/kkphimplayer6/{sub}` | `{sub}.kkphimplayer6.com` | Video KKPhim |
+| `/ext/kkphimplayer7/{sub}` | `{sub}.kkphimplayer7.com` | Video KKPhim |
+| `/ext/kvp726/{sub}` | `{sub}.kvp726.com` | Video KKPhim |
+| `/` | `phim.lvn123.site` | Toàn bộ web, `/api`, `/data` |
+
+5. Trên server đặt `DISCORD_CLIENT_ID` và `DISCORD_CLIENT_SECRET` (file `.env` cạnh `docker-compose.yml`) rồi `docker compose up -d`; `GET /api/auth/discord/status` phải trả `"enabled":true`.
+6. Mở: vào kênh voice hoặc DM trong Discord, bấm App Launcher (biểu tượng tên lửa) và chọn app. Theo tài liệu Discord, Activity chưa phát hành chỉ người sở hữu app hoặc thành viên team của app mở được; muốn người khác dùng thì phải phát hành app theo yêu cầu của Discord.
+
+Giới hạn: trong Activity, HDX nguyên khối đi qua `/api/hdx/file` của engine (tốn băng thông máy chủ), vì service worker không gửi được `Referer` qua proxy của Discord; DU và KKPhim đi thẳng qua proxy của Discord. KKPhim đổi host video thì phải thêm mapping mới ở cả Portal và `ACTIVITY_URL_MAPPINGS`, nếu không video đó bị CSP của Discord chặn. Kiểm thử: khung giả lập Discord (bắt tay SDK, `authorize`/`authenticate`, CSP chỉ cho phép origin của Activity) phát được DU 1080p qua `/ext/lh3` và nhận đúng các lệnh `SET_ACTIVITY`; chưa chạy trong ứng dụng Discord thật.
 
 ### Đề xuất cho bạn
 

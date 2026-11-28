@@ -10,6 +10,12 @@ import {
   logout as logoutAccount,
 } from "@/lib/account";
 import type { User } from "@/lib/account";
+import {
+  discordActivityErrorMessage,
+  endDiscordActivitySession,
+  isDiscordActivity,
+  startDiscordActivity,
+} from "@/lib/discordActivity";
 import { syncLocalProgress } from "@/lib/progress";
 
 let initialUserRequest: Promise<User> | undefined;
@@ -25,37 +31,61 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactElemen
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [authOpen, setAuthOpen] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    void loadInitialUser()
+  // Inside Discord the session comes from the Discord account running the Activity.
+  const signInWithDiscord = useCallback((isActive: () => boolean = () => true) => {
+    return startDiscordActivity()
       .then((value) => {
-        if (active) setUser(value);
+        if (isActive()) setUser(value);
       })
       .catch((error: unknown) => {
-        if (active && (!(error instanceof AccountError) || error.status !== 401)) {
-          setUser(null);
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
+        if (!isActive()) return;
+        setUser(null);
+        toast.error(discordActivityErrorMessage(error));
       });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const request = isDiscordActivity()
+      ? signInWithDiscord(() => active)
+      : loadInitialUser()
+          .then((value) => {
+            if (active) setUser(value);
+          })
+          .catch((error: unknown) => {
+            if (active && (!(error instanceof AccountError) || error.status !== 401)) {
+              setUser(null);
+            }
+          });
+    void request.finally(() => {
+      if (active) setLoading(false);
+    });
     return () => {
       active = false;
     };
-  }, []);
+  }, [signInWithDiscord]);
 
   useEffect(() => {
     if (user) void syncLocalProgress(user.id);
   }, [user]);
 
-  const openAuth = useCallback((mode: "login" | "register" = "login") => {
-    setAuthMode(mode);
-    setAuthOpen(true);
-  }, []);
+  const openAuth = useCallback(
+    (mode: "login" | "register" = "login") => {
+      // There is no password sign-in inside Discord; signing in asks Discord again.
+      if (isDiscordActivity()) {
+        void signInWithDiscord();
+        return;
+      }
+      setAuthMode(mode);
+      setAuthOpen(true);
+    },
+    [signInWithDiscord],
+  );
   const closeAuth = useCallback(() => setAuthOpen(false), []);
   const logout = useCallback(async () => {
     try {
       await logoutAccount();
+      if (isDiscordActivity()) endDiscordActivitySession();
       setUser(null);
     } catch (error: unknown) {
       toast.error(accountErrorMessage(error));

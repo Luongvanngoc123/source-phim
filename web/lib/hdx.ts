@@ -1,4 +1,5 @@
 import { API_BASE } from "./engine";
+import { activityUrl, isDiscordActivity } from "./discordActivity";
 import type { HdxSource } from "@/types/engine";
 
 /** The worker that serves the backup server's files; see `public/hdx-sw.js`. */
@@ -49,7 +50,16 @@ export function isProxyStream(sources: HdxSource[]): boolean {
 /** What the `<video>` element plays for one source. */
 export function hdxMediaUrl(source: HdxSource): string {
   if ("proxy" in source) {
-    return `${API_BASE}${source.proxy}`;
+    return activityUrl(`${API_BASE}${source.proxy}`);
+  }
+  // Discord's proxy cannot carry the worker's requests, so the engine reads the file instead.
+  if (isDiscordActivity()) {
+    const query = new URLSearchParams({
+      u: source.url,
+      s: String(source.size),
+      p: String(source.part_size),
+    });
+    return activityUrl(`${API_BASE}/api/hdx/file?${query.toString()}`);
   }
   const query = new URLSearchParams({
     u: source.url,

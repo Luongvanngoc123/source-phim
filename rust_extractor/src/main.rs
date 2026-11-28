@@ -5,7 +5,11 @@ mod store;
 use accounts::AccountState;
 
 use avs_direct_m3u8::{
-    abyss::{hdx_sources, HdxPartCache},
+    abyss::{
+        hdx_sources, open_whole_file_range, plan_whole_file_span, unscramble_head_at,
+        whole_file_key, whole_file_part_url, whole_file_scrambled, whole_file_source_ok,
+        HdxPartCache, ENCRYPTED_HEAD,
+    },
     build_direct_cdn_m3u8, cdn_host, du_down_for, parent_host,
     scraper::{
         fetch_anime_detail, fetch_catalog_list, fetch_genres_and_seasons, fetch_home_page,
@@ -17,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -919,6 +923,125 @@ fn handle_hdx_proxy(
     let _ = stream.flush();
 }
 
+/// Read an HDX whole-file source for the Discord Activity.
+///
+/// Inside the Activity every request goes through Discord's proxy, so the browser cannot send
+/// the Abyss Referer the storage host demands, which is how the service worker reads these
+/// files. The engine reads the part instead and unscrambles the head before passing it on.
+/// Each request is answered from the one part holding its first byte, like the worker does.
+fn handle_hdx_file(
+    mut stream: TcpStream,
+    query: &str,
+    range_header: Option<&str>,
+    head_only: bool,
+) {
+    let _ = stream.set_nodelay(true);
+    let (Some(url), Some(size), Some(part_size)) = (
+        parse_query_param(query, "u"),
+        parse_query_param(query, "s").and_then(|v| v.parse::<u64>().ok()),
+        parse_query_param(query, "p").and_then(|v| v.parse::<u64>().ok()),
+    ) else {
+        send_json_result_with_head(
+            stream,
+            Err("BAD_REQUEST: Thiếu tham số nguồn phát".into()),
+            head_only,
+        );
+        return;
+    };
+    if !whole_file_source_ok(&url, size, part_size) {
+        send_json_result_with_head(
+            stream,
+            Err("BAD_REQUEST: Tham số nguồn phát không hợp lệ".into()),
+            head_only,
+        );
+        return;
+    }
+    let Some((start, end)) = parse_byte_range(range_header, size, HDX_OPEN_RANGE_WINDOW) else {
+        let header = format!(
+            "HTTP/1.1 416 Range Not Satisfiable\r\n\
+             Content-Range: bytes */{size}\r\n\
+             Content-Length: 0\r\n\
+             Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.flush();
+        return;
+    };
+    // One upstream read answers the request and the storage agent's deadline covers its whole
+    // body, so an explicit range is held to the open-range window too; the player asks again
+    // from where the answer ends.
+    let end = end.min(start + (HDX_OPEN_RANGE_WINDOW - 1));
+    let span = plan_whole_file_span(start, end, size, part_size);
+    let header = format!(
+        "HTTP/1.1 206 Partial Content\r\n\
+         Content-Type: video/mp4\r\n\
+         Content-Length: {}\r\n\
+         Content-Range: bytes {}-{}/{size}\r\n\
+         Accept-Ranges: bytes\r\n\
+         Cache-Control: public, max-age=3600\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Cross-Origin-Resource-Policy: cross-origin\r\n\
+         Connection: close\r\n\r\n",
+        span.end - span.start + 1,
+        span.start,
+        span.end,
+    );
+    if head_only {
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    let key = if span.part == 0 && span.start < ENCRYPTED_HEAD {
+        match whole_file_scrambled(&url) {
+            Ok(true) => Some(whole_file_key(&url)),
+            Ok(false) => None,
+            Err(error) => {
+                send_json_result_with_head(stream, Err(error), false);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let response = match open_whole_file_range(
+        &whole_file_part_url(&url, span.part),
+        span.upstream_start,
+        span.upstream_end,
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            send_json_result_with_head(stream, Err(error), false);
+            return;
+        }
+    };
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    let mut body = response
+        .into_reader()
+        .take(span.end - span.start + 1);
+    let mut buffer = vec![0_u8; 65_536];
+    let mut offset = span.start;
+    loop {
+        let read = match body.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        let chunk = &mut buffer[..read];
+        if let Some(key) = key.as_deref() {
+            if unscramble_head_at(key, offset, chunk).is_err() {
+                return;
+            }
+        }
+        // The head is already sent, so a client that left only ends the copy.
+        if stream.write_all(chunk).is_err() {
+            return;
+        }
+        offset += read as u64;
+    }
+    let _ = stream.flush();
+}
+
 fn map_error_status_and_message(err: &str) -> (&'static str, &str) {
     if let Some(msg) = err.strip_prefix("NOT_FOUND:").or_else(|| err.strip_prefix("NO_SOURCE:")) {
         ("404 Not Found", msg.trim())
@@ -1502,6 +1625,7 @@ fn handle_client(
                     "/api/image?url=<image_url>",
                     "/api/stream?url=<watch_url>",
                     "/api/hdx?o=<host>&pa=<path>&s=<size>&p=<chunk>",
+                    "/api/hdx/file?u=<url>&s=<size>&p=<part_size>",
                     "/api/playlist.m3u8?url=<watch_or_player_url>",
                     "/api/extract?url=<watch_or_player_url>"
                 ]
@@ -1677,6 +1801,9 @@ fn handle_client(
                 head_only,
                 hdx_cache,
             );
+        }
+        "/api/hdx/file" => {
+            handle_hdx_file(stream, query, request.header("range"), head_only);
         }
         "/api/extract" | "/extract" => {
             let target = parse_query_param(query, "url")

@@ -1,4 +1,5 @@
 import { getCachedJson, EngineError } from "./engine";
+import { activityUrl } from "./discordActivity";
 import { paths } from "./paths";
 
 const BASE_URL = process.env.NEXT_PUBLIC_KK_API ?? "https://phimapi.com";
@@ -144,8 +145,8 @@ function categories(value: KkCategory[] | undefined): ICategory[] {
 }
 
 function toMovie(movie: KkMovie, pathImage?: string): IMovie {
-  const poster = absoluteImage(movie.poster_url, pathImage);
-  const thumb = absoluteImage(movie.thumb_url || movie.poster_url, pathImage);
+  const poster = activityUrl(absoluteImage(movie.poster_url, pathImage));
+  const thumb = activityUrl(absoluteImage(movie.thumb_url || movie.poster_url, pathImage));
   return {
     source: "kk",
     _id: `kk_${movie.slug}`,

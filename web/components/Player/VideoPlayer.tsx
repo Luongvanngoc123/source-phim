@@ -13,6 +13,7 @@ import type {
 import { stripAdBreaks } from "../../lib/adfilter";
 import { API_BASE, EngineError, getStream } from "../../lib/engine";
 import { defaultSourceIndex, ensureHdxWorker, hdxMediaUrl, isProxyStream } from "../../lib/hdx";
+import { isDiscordActivity } from "../../lib/discordActivity";
 import { attachSeekPreview } from "./seekPreview";
 import styles from "./VideoPlayer.module.css";
 
@@ -405,8 +406,12 @@ export default function VideoPlayer({
               return;
             }
             // Proxy files play straight from the engine; only the older whole-file form needs
-            // the service worker.
-            if (!isProxyStream(stream.sources) && !(await ensureHdxWorker())) {
+            // the service worker, and inside Discord the engine serves that form too.
+            if (
+              !isProxyStream(stream.sources) &&
+              !isDiscordActivity() &&
+              !(await ensureHdxWorker())
+            ) {
               setFatalError("no-worker");
               return;
             }

@@ -1,3 +1,5 @@
+import { originalUrl } from "./discordActivity";
+
 type FilmSource = "avs" | "kk";
 
 export interface DiscordProfile {
@@ -99,6 +101,16 @@ interface ApiResponse {
   retry_after?: unknown;
 }
 
+/**
+ * The session inside the Discord Activity, where the cookie cannot be kept. When set, it
+ * authenticates every request instead of the cookie.
+ */
+let bearerSession: string | null = null;
+
+export function setBearerSession(token: string | null): void {
+  bearerSession = token;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
@@ -108,6 +120,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       cache: "no-store",
       headers: {
         ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(bearerSession ? { Authorization: `Bearer ${bearerSession}` } : {}),
         ...init.headers,
       },
     });
@@ -191,6 +204,21 @@ export function discordAuthUrl(mode: "login" | "link", returnTo?: string): strin
     params.set("return_to", returnTo);
   }
   return `/api/auth/discord?${params.toString()}`;
+}
+
+/** Exchange an Activity's authorize code for a Discord token and an Animora session. */
+export async function activityLogin(
+  code: string,
+): Promise<{ access_token: string; session_token: string; user: User }> {
+  const result = await request<{ access_token: string; session_token: string; user: User }>(
+    "/api/auth/discord/activity",
+    body({ code }),
+  );
+  return {
+    access_token: result.access_token,
+    session_token: result.session_token,
+    user: result.user,
+  };
 }
 
 export async function unlinkDiscord(): Promise<User> {
@@ -295,8 +323,10 @@ export function toFilmRef(movie: IMovie): FilmRef {
     id: movie.slug,
     source: movie.source,
     title: movie.name,
-    poster: movie.poster_url,
-    banner: movie.thumb_url,
+    // Inside the Discord Activity the adapters hand out proxied addresses; the account keeps
+    // the original ones so they work everywhere, including on the user's Discord profile.
+    poster: originalUrl(movie.poster_url),
+    banner: originalUrl(movie.thumb_url),
     genres: movie.category.map((genre) => ({ slug: genre.slug, name: genre.name })),
   };
 }

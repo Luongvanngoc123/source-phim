@@ -8,6 +8,7 @@ import {
   streamInfoUrl,
 } from "./engine";
 import { detailToFilm, toMovie, toPagination } from "./adapter";
+import { activityUrl } from "./discordActivity";
 import {
   getCategory,
   getCountry,
@@ -119,6 +120,7 @@ function suggestMovie(item: {
   poster: string;
   episode_note: string | null;
 }): IMovie {
+  const poster = activityUrl(item.poster);
   return {
     source: "avs",
     _id: item.slug,
@@ -126,8 +128,8 @@ function suggestMovie(item: {
     name: item.title,
     origin_name: item.episode_note ?? "",
     content: "",
-    thumb_url: item.poster,
-    poster_url: item.poster,
+    thumb_url: poster,
+    poster_url: poster,
     backdrops: [],
     badges: [],
     episode_current: "",

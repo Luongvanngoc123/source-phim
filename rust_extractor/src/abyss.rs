@@ -6,7 +6,7 @@
 //! them, so the browser can read the video straight from the storage host.
 
 use crate::{parent_host, scraper, url_encode, watch_page_on, DEFAULT_UA};
-use aes::cipher::{KeyIvInit, StreamCipher};
+use aes::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use md5::{Digest, Md5};
 use serde_json::{json, Map, Value};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
 /// The bytes at the start of the first part that are scrambled.
-const ENCRYPTED_HEAD: u64 = 65536;
+pub const ENCRYPTED_HEAD: u64 = 65536;
 
 /// Host that serves the same embed page as `abyssplayer.com`, which several Vietnamese
 /// networks refuse to connect to.
@@ -380,6 +380,183 @@ pub fn decrypt_with_hex_key(key_hex: &str, data: &mut [u8]) -> Result<(), String
     let mut cipher = Aes256Ctr::new(key.into(), counter.into());
     cipher.apply_keystream(data);
     Ok(())
+}
+
+/// The largest whole-file source the engine reads on the browser's behalf.
+const WHOLE_FILE_MAX_SIZE: u64 = 8_000_000_000;
+/// How many whole-file sources' scrambled-or-not answers are remembered, and for how long.
+const SCRAMBLE_CACHE_CAP: usize = 256;
+const SCRAMBLE_CACHE_TTL: Duration = Duration::from_secs(600);
+
+static SCRAMBLED_FILES: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether `url` names a whole-file source of `size` bytes, cut into `part_size` parts, on the
+/// Abyss storage host and nothing else, so reading it for the browser is never an open proxy.
+///
+/// The file name carries the size between dots, as every whole-file source's does.
+pub fn whole_file_source_ok(url: &str, size: u64, part_size: u64) -> bool {
+    if !(1..=WHOLE_FILE_MAX_SIZE).contains(&size) || !(1..=size).contains(&part_size) {
+        return false;
+    }
+    let Some((host, path)) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    let Some(label) = host.strip_suffix(".sssrr.org") else {
+        return false;
+    };
+    if label.is_empty() || !label.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if path.contains("..")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.contains(&format!(".{size}.")))
+}
+
+/// The stretch of a whole-file request one upstream read answers.
+#[derive(Debug, PartialEq)]
+pub struct WholeFileSpan {
+    /// The part holding the first requested byte.
+    pub part: u64,
+    /// First and last bytes served, inclusive, counted in the whole file.
+    pub start: u64,
+    pub end: u64,
+    /// The same bytes counted within the part.
+    pub upstream_start: u64,
+    pub upstream_end: u64,
+}
+
+/// Plan the answer to a request for `start..=end`: the part holding `start`, up to the end of
+/// that part, exactly as the service worker's `planRequest` does. `start` lies within `size`.
+pub fn plan_whole_file_span(start: u64, end: u64, size: u64, part_size: u64) -> WholeFileSpan {
+    let part = start / part_size;
+    let part_start = part * part_size;
+    let part_end = size.min(part_start + part_size) - 1;
+    let last = end.min(part_end);
+    WholeFileSpan {
+        part,
+        start,
+        end: last,
+        upstream_start: start - part_start,
+        upstream_end: last - part_start,
+    }
+}
+
+/// The URL of one part: the first is the file itself, the rest carry their number.
+pub fn whole_file_part_url(url: &str, part: u64) -> String {
+    if part == 0 {
+        url.to_string()
+    } else {
+        format!("{url}{part}")
+    }
+}
+
+/// The key that opens a whole-file source's head: the MD5 of its file name, as in
+/// `shape_sources`.
+pub fn whole_file_key(url: &str) -> String {
+    md5_hex(url.rsplit('/').next().unwrap_or_default())
+}
+
+/// Undo the scrambling of `data`, which starts `offset` bytes into the file.
+///
+/// The head is one AES-256-CTR stream from the file's first byte, so each byte is undone with
+/// the keystream at its own position and `data` may start anywhere, even across the head's
+/// end. Bytes past the head are left alone.
+pub fn unscramble_head_at(key_hex: &str, offset: u64, data: &mut [u8]) -> Result<(), String> {
+    if offset >= ENCRYPTED_HEAD {
+        return Ok(());
+    }
+    let key = key_hex.as_bytes();
+    if key.len() != 32 {
+        return Err("Khóa HDX không đủ 32 ký tự".into());
+    }
+    let limit = data.len().min((ENCRYPTED_HEAD - offset) as usize);
+    let mut cipher = Aes256Ctr::new(key.into(), key[..16].into());
+    cipher.seek(offset);
+    cipher.apply_keystream(&mut data[..limit]);
+    Ok(())
+}
+
+/// Bytes 4 to 8 of an MP4 name its type; a file that already reads as one is not scrambled.
+fn looks_like_mp4(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp".as_slice())
+}
+
+/// Ask the storage host for bytes `from..=to` of one part of a whole-file source.
+///
+/// The host serves these files only with the Abyss player's Referer, which a browser inside
+/// the Discord Activity cannot send, so the engine asks. Anything but a 206 is an error; a
+/// network failure or server error is retried once, as the player does.
+pub fn open_whole_file_range(url: &str, from: u64, to: u64) -> Result<ureq::Response, String> {
+    let range = format!("bytes={from}-{to}");
+    let request = || {
+        SORA_AGENT
+            .get(url)
+            .set("Range", &range)
+            .set("Referer", "https://abyssplayer.com/")
+            .call()
+    };
+    let response = match request() {
+        Err(ureq::Error::Transport(_) | ureq::Error::Status(500..=599, _)) => {
+            thread::sleep(Duration::from_millis(100));
+            request()
+        }
+        other => other,
+    };
+    match response {
+        Ok(response) if response.status() == 206 => Ok(response),
+        Ok(response) => Err(format!(
+            "UPSTREAM_DOWN: Máy chủ HDX trả mã {} thay vì 206",
+            response.status()
+        )),
+        Err(error) => Err(format!("UPSTREAM_DOWN: Không tải được tệp phim HDX: {error}")),
+    }
+}
+
+/// Whether a whole-file source's head is scrambled; some files are stored plain.
+///
+/// Decided once per file from its first eight bytes and remembered for ten minutes.
+pub fn whole_file_scrambled(url: &str) -> Result<bool, String> {
+    let now = Instant::now();
+    {
+        let files = SCRAMBLED_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&(checked_at, scrambled)) = files.get(url) {
+            if now.duration_since(checked_at) < SCRAMBLE_CACHE_TTL {
+                return Ok(scrambled);
+            }
+        }
+    }
+    let mut head = Vec::with_capacity(8);
+    open_whole_file_range(url, 0, 7)?
+        .into_reader()
+        .take(8)
+        .read_to_end(&mut head)
+        .map_err(|e| format!("UPSTREAM_DOWN: Đọc tệp phim HDX lỗi: {e}"))?;
+    let scrambled = !looks_like_mp4(&head);
+    let mut files = SCRAMBLED_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    files.retain(|_, (checked_at, _)| now.duration_since(*checked_at) < SCRAMBLE_CACHE_TTL);
+    while files.len() >= SCRAMBLE_CACHE_CAP && !files.contains_key(url) {
+        let Some(oldest) = files
+            .iter()
+            .min_by_key(|(_, (checked_at, _))| *checked_at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        files.remove(&oldest);
+    }
+    files.insert(url.to_string(), (now, scrambled));
+    Ok(scrambled)
 }
 
 /// Read the `<a class="btn3dsv" …>` buttons of the site's server picker.
@@ -913,5 +1090,84 @@ mod tests {
             assert_eq!(&*worker.join().unwrap(), &[7, 8, 9]);
         }
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    const WHOLE_FILE: &str =
+        "https://pxqg0b5k1i0.sssrr.org/f/0/0/792074bbfdcc6117d941d20f34aa4.647632531.5";
+
+    #[test]
+    fn only_storage_host_whole_files_are_read_for_the_browser() {
+        let size = 647_632_531;
+        assert!(whole_file_source_ok(WHOLE_FILE, size, size));
+        assert!(whole_file_source_ok(WHOLE_FILE, size, 2_097_152));
+        assert!(!whole_file_source_ok(WHOLE_FILE, size - 1, size - 1));
+        assert!(!whole_file_source_ok(WHOLE_FILE, size, 0));
+        assert!(!whole_file_source_ok(WHOLE_FILE, size, size + 1));
+        assert!(!whole_file_source_ok(WHOLE_FILE, 0, 0));
+        for url in [
+            "http://pxqg0b5k1i0.sssrr.org/f/0/0/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://evil.example/f/0/0/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://pxqg0b5k1i0.sssrr.org.evil.example/f/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://a-b.sssrr.org/f/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://.sssrr.org/f/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://x@pxqg0b5k1i0.sssrr.org/f/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://pxqg0b5k1i0.sssrr.org:8443/f/792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://pxqg0b5k1i0.sssrr.org/f/../792074bbfdcc6117d941d20f34aa4.647632531.5",
+            "https://pxqg0b5k1i0.sssrr.org/f/792074bbfdcc6117d941d20f34aa4.647632531.5?x=1",
+            "https://pxqg0b5k1i0.sssrr.org/f/792074bbfdcc6117d941d20f34aa4.647632531.5#x",
+            "https://pxqg0b5k1i0.sssrr.org/f/0/0/647632531.5/name.mp4",
+            "https://pxqg0b5k1i0.sssrr.org",
+        ] {
+            assert!(!whole_file_source_ok(url, size, size), "{url}");
+        }
+        assert!(!whole_file_source_ok(
+            "https://pxqg0b5k1i0.sssrr.org/f/0/0/a.1.5",
+            8_000_000_001,
+            8_000_000_001
+        ));
+    }
+
+    #[test]
+    fn a_request_is_answered_from_the_part_holding_its_first_byte() {
+        assert_eq!(
+            plan_whole_file_span(3_990, 4_100, 10_000, 4_000),
+            WholeFileSpan { part: 0, start: 3_990, end: 3_999, upstream_start: 3_990, upstream_end: 3_999 }
+        );
+        assert_eq!(
+            plan_whole_file_span(4_000, 4_100, 10_000, 4_000),
+            WholeFileSpan { part: 1, start: 4_000, end: 4_100, upstream_start: 0, upstream_end: 100 }
+        );
+        assert_eq!(
+            plan_whole_file_span(9_000, 20_000, 10_000, 4_000),
+            WholeFileSpan { part: 2, start: 9_000, end: 9_999, upstream_start: 1_000, upstream_end: 1_999 }
+        );
+        assert_eq!(
+            plan_whole_file_span(0, 9_999, 10_000, 10_000),
+            WholeFileSpan { part: 0, start: 0, end: 9_999, upstream_start: 0, upstream_end: 9_999 }
+        );
+        assert_eq!(whole_file_part_url(WHOLE_FILE, 0), WHOLE_FILE);
+        assert_eq!(whole_file_part_url(WHOLE_FILE, 2), format!("{WHOLE_FILE}2"));
+        assert_eq!(
+            whole_file_key(WHOLE_FILE),
+            md5_hex("792074bbfdcc6117d941d20f34aa4.647632531.5")
+        );
+    }
+
+    #[test]
+    fn the_head_unscrambles_from_any_offset() {
+        let key = whole_file_key(WHOLE_FILE);
+        let original: Vec<u8> = (0..80_000_u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut whole = original.clone();
+        decrypt_with_hex_key(&key, &mut whole).unwrap();
+        for offset in [0_usize, 13, 65_530, 70_000] {
+            let mut chunk = original[offset..offset + 1_000].to_vec();
+            unscramble_head_at(&key, offset as u64, &mut chunk).unwrap();
+            let expected: Vec<u8> = (offset..offset + 1_000)
+                .map(|at| if (at as u64) < ENCRYPTED_HEAD { whole[at] } else { original[at] })
+                .collect();
+            assert_eq!(chunk, expected, "offset {offset}");
+        }
+        assert!(looks_like_mp4(b"\0\0\0\x20ftypisom"));
+        assert!(!looks_like_mp4(b"\0\0\0\x20ftu"));
     }
 }

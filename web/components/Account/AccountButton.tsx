@@ -6,6 +6,7 @@ import { useAuth } from "@/context/AuthContext";
 import { formatWatchClock, getMyPresence } from "@/lib/account";
 import type { WatchingPresence } from "@/lib/account";
 import { paths } from "@/lib/paths";
+import { isDiscordActivity, useDiscordActivityStatus } from "@/lib/discordActivity";
 
 export default function AccountButton(): ReactElement | null {
   const { user, loading, openAuth, logout } = useAuth();
@@ -13,6 +14,7 @@ export default function AccountButton(): ReactElement | null {
   const [avatarError, setAvatarError] = useState(false);
   const [presence, setPresence] = useState<WatchingPresence | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const activityStatus = useDiscordActivityStatus();
 
   useEffect(() => {
     const onMouseDown = (event: MouseEvent) => {
@@ -44,6 +46,25 @@ export default function AccountButton(): ReactElement | null {
   }, [open, user]);
 
   if (loading) return null;
+  if (!user && isDiscordActivity()) {
+    // Inside Discord the account is the Discord one; there is no password sign-in to offer.
+    const pending = activityStatus === "pending";
+    const failed = activityStatus === "failed";
+    return (
+      <div className="flex items-center gap-2 text-[13px] text-white">
+        {failed ? <span className="text-white/70">Chưa đăng nhập được Discord.</span> : null}
+        <button
+          type="button"
+          disabled={pending}
+          className="inline-flex items-center gap-2 whitespace-nowrap rounded-full border border-white/25 px-3 py-1.5 transition-colors hover:border-primary hover:text-primary disabled:opacity-60"
+          onClick={() => openAuth("login")}
+        >
+          <i className="fa-brands fa-discord text-xs" aria-hidden="true" />
+          {pending ? "Đang đăng nhập…" : failed ? "Thử lại" : "Đăng nhập Discord"}
+        </button>
+      </div>
+    );
+  }
   if (!user) {
     return (
       <button

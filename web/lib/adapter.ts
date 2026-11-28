@@ -1,4 +1,5 @@
 import type { AnimeDetail, AnimeListItem, Episode, FeaturedItem } from "@/types/engine";
+import { activityUrl } from "./discordActivity";
 import { paths } from "./paths";
 
 const ITEMS_PER_PAGE = 30;
@@ -25,7 +26,8 @@ function categories(genres: { slug: string; name: string }[]): ICategory[] {
 
 export function toMovie(item: AnimeListItem | FeaturedItem): IMovie {
   const [episodeCurrent, episodeTotal] = splitProgress(item.progress, item.episode_badge);
-  const banner = "banner" in item && item.banner ? item.banner : "";
+  const banner = activityUrl("banner" in item && item.banner ? item.banner : "");
+  const poster = activityUrl(item.poster);
   const upcomingLabel = item.countdown_seconds === null ? item.schedule_badge : null;
   const subtitle = item.views_or_subtitle ?? "";
   return {
@@ -35,8 +37,8 @@ export function toMovie(item: AnimeListItem | FeaturedItem): IMovie {
     origin_name: subtitle.startsWith("Lượt xem") ? "" : subtitle,
     slug: item.slug,
     content: item.description ?? "",
-    thumb_url: banner || item.poster,
-    poster_url: item.poster,
+    thumb_url: banner || poster,
+    poster_url: poster,
     backdrops: banner ? [banner] : [],
     badges: upcomingLabel ? [{ type: "new", text: upcomingLabel }] : [],
     episode_current: episodeCurrent,
@@ -51,6 +53,8 @@ export function toMovie(item: AnimeListItem | FeaturedItem): IMovie {
 
 export function detailToMovie(detail: AnimeDetail): IMovie {
   const [episodeCurrent, episodeTotal] = splitProgress(detail.duration);
+  const banner = activityUrl(detail.banner);
+  const poster = activityUrl(detail.poster);
   return {
     source: "avs",
     _id: detail.slug,
@@ -58,9 +62,9 @@ export function detailToMovie(detail: AnimeDetail): IMovie {
     origin_name: detail.sub_title ?? "",
     slug: detail.slug,
     content: detail.description,
-    thumb_url: detail.banner || detail.poster,
-    poster_url: detail.poster,
-    backdrops: detail.banner ? [detail.banner] : [],
+    thumb_url: banner || poster,
+    poster_url: poster,
+    backdrops: banner ? [banner] : [],
     badges: [],
     episode_current: episodeCurrent,
     episode_total: episodeTotal,

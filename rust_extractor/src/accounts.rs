@@ -18,6 +18,10 @@ const OAUTH_STATE_TTL: Duration = Duration::from_secs(600);
 const OAUTH_STATE_CAP: usize = 512;
 const PRESENCE_STALE_AFTER_SECONDS: i64 = 120;
 const RPC_TOKEN_PREFIX: &str = "avs_rpc_";
+/// Prefix of the session token the Discord Activity sends as a bearer header, because its
+/// iframe cannot keep the `avs_session` cookie.
+const SESSION_TOKEN_PREFIX: &str = "avs_sess_";
+const DISCORD_ACTIVITY_PATH: &str = "/api/auth/discord/activity";
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 static PASSWORD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -135,8 +139,15 @@ pub fn handle_request(
         return true;
     }
     // Checked for every state-changing request, with or without a body (sign-out and the
-    // DELETE routes have none).
-    if !origin_allowed(request) && matches!(request.method.as_str(), "POST" | "PUT" | "DELETE") {
+    // DELETE routes have none). A session bearer is not an ambient credential a foreign page
+    // could ride, and the Activity's sign-in carries none yet, so neither needs the check.
+    let origin_exempt = session_bearer(request).is_some()
+        || (request.method == "POST" && request.path == DISCORD_ACTIVITY_PATH);
+    let discord_client_id = state.discord.as_ref().map(|config| config.client_id.as_str());
+    if !origin_exempt
+        && !origin_allowed(request, discord_client_id)
+        && matches!(request.method.as_str(), "POST" | "PUT" | "DELETE")
+    {
         send_error(
             stream,
             head_only,
@@ -211,6 +222,7 @@ fn dispatch(
         ("GET", "/api/auth/discord") => discord_start(stream, request, state, head_only),
         ("GET", "/api/auth/discord/callback") => discord_callback(stream, request, state, head_only),
         ("POST", "/api/auth/discord/unlink") => discord_unlink(stream, request, state, head_only),
+        ("POST", DISCORD_ACTIVITY_PATH) => discord_activity(stream, request, state, head_only),
         ("GET", "/api/me/favorites") => favorites_list(stream, request, state, head_only),
         ("PUT", "/api/me/favorites") => favorite_save(stream, request, state, head_only),
         ("DELETE", "/api/me/favorites") => favorite_remove(stream, request, state, head_only),
@@ -424,14 +436,9 @@ fn logout(
     state: &AccountState,
     head_only: bool,
 ) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
-    if let Some(token) = session_cookie(request) {
-        if let Ok(bytes) = URL_SAFE_NO_PAD.decode(token) {
-            if bytes.len() == 32 {
-                let hash = token_hash(&bytes);
-                if let Some(store) = state.store.as_ref() {
-                    let _ = store.delete_session(&hash);
-                }
-            }
+    if let Some(hash) = presented_session_hash(request) {
+        if let Some(store) = state.store.as_ref() {
+            let _ = store.delete_session(&hash);
         }
     }
     let secure = secure_cookie(request);
@@ -727,18 +734,19 @@ fn discord_callback(
         );
         return Ok(());
     };
-    let (profile, display_name) = match exchange_discord_code(config, &code, &redirect_uri) {
-        Ok(result) => result,
-        Err(error_code) => {
+    let grant = match exchange_discord_code(config, &code, Some(&redirect_uri)) {
+        Ok(grant) => grant,
+        Err(error) => {
             send_redirect(
                 stream,
                 head_only,
-                &format!("/tai-khoan?discord_error={error_code}"),
+                &format!("/tai-khoan?discord_error={}", error.callback_code()),
                 &[clear_cookie],
             );
             return Ok(());
         }
     };
+    let profile = grant.profile;
     let Some(store) = state.store.as_ref() else {
         send_redirect(
             stream,
@@ -759,25 +767,8 @@ fn discord_callback(
         return Ok(());
     }
 
-    let user = match store.find_user_by_discord_id(&profile.id) {
-        Ok(Some(existing)) => {
-            let _ = store.link_discord(existing.id, &profile);
-            existing
-        }
-        Ok(None) => {
-            match store.create_discord_user(&profile.username, &display_name, &profile, now()) {
-                Ok(created) => created,
-                Err(_) => {
-                    send_redirect(
-                        stream,
-                        head_only,
-                        "/tai-khoan?discord_error=server_error",
-                        &[clear_cookie],
-                    );
-                    return Ok(());
-                }
-            }
-        }
+    let user = match discord_login_user(store, &profile, &grant.display_name) {
+        Ok(user) => user,
         Err(_) => {
             send_redirect(
                 stream,
@@ -812,6 +803,117 @@ fn discord_callback(
     let location = append_query_param(&oauth_state.return_to, "discord=login");
     let session_cookie = cookie_header(&token, request);
     send_redirect(stream, head_only, &location, &[clear_cookie, session_cookie]);
+    Ok(())
+}
+
+/// The account a Discord sign-in lands on: the one already linked to that Discord user, with
+/// its stored Discord name and avatar refreshed, or a new one made from the profile.
+fn discord_login_user(
+    store: &AccountStore,
+    profile: &DiscordProfile,
+    display_name: &str,
+) -> Result<User, StoreError> {
+    match store.find_user_by_discord_id(&profile.id)? {
+        Some(existing) => match store.link_discord(existing.id, profile) {
+            Ok(Some(refreshed)) => Ok(refreshed),
+            _ => Ok(existing),
+        },
+        None => store.create_discord_user(&profile.username, display_name, profile, now()),
+    }
+}
+
+/// Sign in from inside the Discord Activity.
+///
+/// The Activity's `authorize()` code is exchanged here, and since its iframe cannot keep this
+/// site's cookie the session comes back as a bearer token, together with the Discord access
+/// token the SDK's `authenticate()` needs. No cookie is set.
+fn discord_activity(
+    stream: std::net::TcpStream,
+    request: &Request,
+    state: &AccountState,
+    head_only: bool,
+) -> Result<(), Option<(std::net::TcpStream, ApiError)>> {
+    let Some(config) = state.discord.as_ref() else {
+        return Err(Some((
+            stream,
+            ApiError {
+                status: "503 Service Unavailable",
+                code: "discord_not_configured",
+                message: "Discord sign-in is not configured",
+                field: None,
+                retry_after: None,
+            },
+        )));
+    };
+    let client = client_key(request);
+    if let Some(retry_after) = take_attempt(&state.limits, &client) {
+        send_error(stream, head_only, rate_error(retry_after));
+        return Ok(());
+    }
+    let value = match body_json(request) {
+        Ok(value) => value,
+        Err(error) => return Err(Some((stream, error))),
+    };
+    let code = match string_field(&value, "code", 512) {
+        Ok(code) => code,
+        Err(_) => return Err(Some((stream, invalid("code")))),
+    };
+    let grant = match exchange_discord_code(config, &code, None) {
+        Ok(grant) => grant,
+        Err(DiscordExchangeError::Rejected) => {
+            return Err(Some((
+                stream,
+                ApiError {
+                    status: "401 Unauthorized",
+                    code: "invalid_code",
+                    message: "Discord rejected the authorization code",
+                    field: None,
+                    retry_after: None,
+                },
+            )))
+        }
+        Err(DiscordExchangeError::TokenFailed | DiscordExchangeError::ProfileFailed) => {
+            return Err(Some((
+                stream,
+                ApiError {
+                    status: "502 Bad Gateway",
+                    code: "discord_unreachable",
+                    message: "Discord could not be reached",
+                    field: None,
+                    retry_after: None,
+                },
+            )))
+        }
+    };
+    let Some(store) = state.store.as_ref() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    let user = match discord_login_user(store, &grant.profile, &grant.display_name) {
+        Ok(user) => user,
+        Err(_) => return Err(Some((stream, unavailable_error()))),
+    };
+    let Some((token, hash)) = new_session() else {
+        return Err(Some((stream, unavailable_error())));
+    };
+    if store
+        .create_session(&hash, user.id, now() + SESSION_MAX_AGE)
+        .is_err()
+    {
+        return Err(Some((stream, unavailable_error())));
+    }
+    send_json(
+        stream,
+        head_only,
+        "200 OK",
+        json!({
+            "success": true,
+            "access_token": grant.access_token,
+            "session_token": format!("{SESSION_TOKEN_PREFIX}{token}"),
+            "user": user,
+        }),
+        None,
+        false,
+    );
     Ok(())
 }
 
@@ -856,60 +958,105 @@ fn discord_unlink(
     Ok(())
 }
 
+/// What a Discord sign-in yields: the profile, the display name a new account starts with,
+/// and the user's Discord access token (the Activity hands it to the SDK's `authenticate`).
+struct DiscordGrant {
+    profile: DiscordProfile,
+    display_name: String,
+    access_token: String,
+}
+
+/// Why a Discord authorization code did not become a profile.
+#[derive(Debug, PartialEq)]
+enum DiscordExchangeError {
+    /// Discord refused the code itself: expired, already used, or issued for another app.
+    Rejected,
+    /// The token step failed any other way: network, a Discord outage, an unreadable answer.
+    TokenFailed,
+    /// The code was accepted but the profile could not be read.
+    ProfileFailed,
+}
+
+impl DiscordExchangeError {
+    /// The `discord_error` the account page shows after a failed browser sign-in.
+    fn callback_code(&self) -> &'static str {
+        match self {
+            Self::Rejected | Self::TokenFailed => "token_exchange_failed",
+            Self::ProfileFailed => "profile_fetch_failed",
+        }
+    }
+}
+
+/// Exchange an authorization code and read the Discord profile it grants.
+///
+/// The browser sign-in passes the redirect URI its authorization used; the Activity's
+/// `authorize()` codes are issued without one, and Discord refuses an exchange whose
+/// redirect URI the authorization did not carry, so the Activity passes `None`.
 fn exchange_discord_code(
     config: &DiscordConfig,
     code: &str,
-    redirect_uri: &str,
-) -> Result<(DiscordProfile, String), &'static str> {
+    redirect_uri: Option<&str>,
+) -> Result<DiscordGrant, DiscordExchangeError> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build();
-    let form_body = format!(
-        "grant_type=authorization_code&client_id={}&client_secret={}&code={}&redirect_uri={}",
+    let mut form_body = format!(
+        "grant_type=authorization_code&client_id={}&client_secret={}&code={}",
         avs_direct_m3u8::url_encode(&config.client_id),
         avs_direct_m3u8::url_encode(&config.client_secret),
         avs_direct_m3u8::url_encode(code),
-        avs_direct_m3u8::url_encode(redirect_uri),
     );
-    let token_text = agent
+    if let Some(uri) = redirect_uri {
+        form_body.push_str("&redirect_uri=");
+        form_body.push_str(&avs_direct_m3u8::url_encode(uri));
+    }
+    let token_text = match agent
         .post("https://discord.com/api/v10/oauth2/token")
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("Accept", "application/json")
         .send_string(&form_body)
-        .map_err(|_| "token_exchange_failed")?
-        .into_string()
-        .map_err(|_| "token_exchange_failed")?;
+    {
+        Ok(response) => response
+            .into_string()
+            .map_err(|_| DiscordExchangeError::TokenFailed)?,
+        Err(ureq::Error::Status(status, _)) if (400..500).contains(&status) && status != 429 => {
+            return Err(DiscordExchangeError::Rejected)
+        }
+        Err(_) => return Err(DiscordExchangeError::TokenFailed),
+    };
     let token_json: Value =
-        serde_json::from_str(&token_text).map_err(|_| "token_exchange_failed")?;
+        serde_json::from_str(&token_text).map_err(|_| DiscordExchangeError::TokenFailed)?;
     let access_token = token_json
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or("token_exchange_failed")?;
+        .ok_or(DiscordExchangeError::TokenFailed)?
+        .to_string();
 
     let user_text = agent
         .get("https://discord.com/api/v10/users/@me")
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Accept", "application/json")
         .call()
-        .map_err(|_| "profile_fetch_failed")?
+        .map_err(|_| DiscordExchangeError::ProfileFailed)?
         .into_string()
-        .map_err(|_| "profile_fetch_failed")?;
-    let user_json: Value = serde_json::from_str(&user_text).map_err(|_| "profile_fetch_failed")?;
+        .map_err(|_| DiscordExchangeError::ProfileFailed)?;
+    let user_json: Value =
+        serde_json::from_str(&user_text).map_err(|_| DiscordExchangeError::ProfileFailed)?;
     let id = user_json
         .get("id")
         .and_then(Value::as_str)
         .filter(|value| {
             !value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_digit())
         })
-        .ok_or("profile_fetch_failed")?
+        .ok_or(DiscordExchangeError::ProfileFailed)?
         .to_string();
     let username: String = user_json
         .get("username")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or("profile_fetch_failed")?
+        .ok_or(DiscordExchangeError::ProfileFailed)?
         .chars()
         .take(64)
         .collect();
@@ -933,14 +1080,15 @@ fn exchange_discord_code(
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
         .map(|hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128"));
-    Ok((
-        DiscordProfile {
+    Ok(DiscordGrant {
+        profile: DiscordProfile {
             id,
             username,
             avatar,
         },
         display_name,
-    ))
+        access_token,
+    })
 }
 
 fn favorites_list(
@@ -1309,7 +1457,9 @@ fn presence_get(
     let Some(store) = state.store.as_ref() else {
         return Err(Some((stream, unavailable_error())));
     };
-    let user = if request.header("authorization").is_some() {
+    // An `avs_rpc_` token is the desktop presence client's read-only credential; a session
+    // (cookie, or the Activity's `avs_sess_` bearer) reads the same answer.
+    let user = if request.header("authorization").is_some() && session_bearer(request).is_none() {
         let Some(hash) = bearer_rpc_token_hash(request) else {
             return Err(Some((stream, unauthenticated())));
         };
@@ -1415,16 +1565,9 @@ fn rpc_token_delete(
 }
 
 fn require_auth(request: &Request, state: &AccountState) -> Result<Authenticated, ApiError> {
-    let Some(token) = session_cookie(request) else {
+    let Some(hash) = presented_session_hash(request) else {
         return Err(unauthenticated());
     };
-    let bytes = URL_SAFE_NO_PAD
-        .decode(token)
-        .map_err(|_| unauthenticated())?;
-    if bytes.len() != 32 {
-        return Err(unauthenticated());
-    }
-    let hash = token_hash(&bytes);
     let store = state.store.as_ref().ok_or_else(unavailable_error)?;
     let user = store
         .session_user(&hash, now())
@@ -1571,6 +1714,39 @@ fn bearer_rpc_token_hash(request: &Request) -> Option<Vec<u8>> {
         return None;
     }
     parse_rpc_token_hash(token.trim())
+}
+
+/// The token of an `avs_sess_` bearer header, when the request carries one.
+fn session_bearer(request: &Request) -> Option<&str> {
+    let auth = request.header("authorization")?.trim();
+    let (scheme, token) = auth.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    token.starts_with(SESSION_TOKEN_PREFIX).then_some(token)
+}
+
+fn parse_session_token_hash(token: &str) -> Option<Vec<u8>> {
+    let encoded = token.strip_prefix(SESSION_TOKEN_PREFIX)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    Some(token_hash(&bytes))
+}
+
+/// The hash of the session a request presents.
+///
+/// An `avs_sess_` bearer header decides alone: a malformed one yields nothing rather than
+/// falling back to the cookie, since bearer requests skip the Origin check and a forged one
+/// must never ride the browser's ambient cookie.
+fn presented_session_hash(request: &Request) -> Option<Vec<u8>> {
+    if let Some(token) = session_bearer(request) {
+        return parse_session_token_hash(token);
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(session_cookie(request)?).ok()?;
+    (bytes.len() == 32).then(|| token_hash(&bytes))
 }
 
 fn send_error(stream: std::net::TcpStream, head_only: bool, error: ApiError) {
@@ -1735,20 +1911,34 @@ fn secure_cookie(request: &Request) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("https"))
 }
 
-fn origin_allowed(request: &Request) -> bool {
+/// Whether a state-changing request comes from this site itself, or from the Discord
+/// Activity's own origin (`https://<client id>.discordsays.com`) when Discord is configured.
+fn origin_allowed(request: &Request, discord_client_id: Option<&str>) -> bool {
     let Some(origin) = request.header("origin") else {
         return true;
     };
-    let Some(host) = request.header("host") else {
-        return false;
-    };
-    let Some((_, origin_rest)) = origin.split_once("://") else {
+    let Some((scheme, origin_rest)) = origin.split_once("://") else {
         return false;
     };
     let Some(authority) = origin_rest.split('/').next() else {
         return false;
     };
-    !authority.is_empty() && authority.eq_ignore_ascii_case(host.trim())
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(client_id) = discord_client_id {
+        if scheme.eq_ignore_ascii_case("https")
+            && authority
+                .strip_suffix(".discordsays.com")
+                .is_some_and(|label| label.eq_ignore_ascii_case(client_id))
+        {
+            return true;
+        }
+    }
+    let Some(host) = request.header("host") else {
+        return false;
+    };
+    authority.eq_ignore_ascii_case(host.trim())
 }
 
 fn new_session() -> Option<(String, Vec<u8>)> {
@@ -2010,5 +2200,110 @@ mod tests {
             ..request
         };
         assert_eq!(bearer_rpc_token_hash(&bad_scheme), None);
+    }
+
+    fn request_with(headers: &[(&str, String)]) -> Request {
+        Request {
+            method: "POST".to_string(),
+            path: "/api/auth/logout".to_string(),
+            query: String::new(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect(),
+            body: Vec::new(),
+            peer_addr: "127.0.0.1:1".parse().expect("address"),
+        }
+    }
+
+    #[test]
+    fn parses_bearer_session_tokens() {
+        let raw_bytes = [0x5A_u8; 32];
+        let token = format!("{SESSION_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw_bytes));
+        assert_eq!(parse_session_token_hash(&token), Some(token_hash(&raw_bytes)));
+        // Wrong prefix, wrong length and broken base64 all fail.
+        assert_eq!(
+            parse_session_token_hash(&format!("{RPC_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw_bytes))),
+            None
+        );
+        assert_eq!(
+            parse_session_token_hash(&format!("{SESSION_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode([1_u8; 31]))),
+            None
+        );
+        assert_eq!(parse_session_token_hash(&format!("{SESSION_TOKEN_PREFIX}!!!")), None);
+        assert_eq!(parse_session_token_hash(SESSION_TOKEN_PREFIX), None);
+
+        let bearer = request_with(&[("authorization", format!("bearer  {token} "))]);
+        assert_eq!(session_bearer(&bearer), Some(token.as_str()));
+        assert_eq!(presented_session_hash(&bearer), Some(token_hash(&raw_bytes)));
+        // An RPC token or another scheme is not a session bearer.
+        let rpc = request_with(&[(
+            "authorization",
+            format!("Bearer {RPC_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw_bytes)),
+        )]);
+        assert_eq!(session_bearer(&rpc), None);
+        let basic = request_with(&[("authorization", format!("Basic {token}"))]);
+        assert_eq!(session_bearer(&basic), None);
+    }
+
+    #[test]
+    fn a_session_bearer_ignores_the_cookie() {
+        let cookie_bytes = [0x11_u8; 32];
+        let bearer_bytes = [0x22_u8; 32];
+        let cookie = format!("avs_session={}", URL_SAFE_NO_PAD.encode(cookie_bytes));
+        let bearer = format!("Bearer {SESSION_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bearer_bytes));
+
+        let cookie_only = request_with(&[("cookie", cookie.clone())]);
+        assert_eq!(presented_session_hash(&cookie_only), Some(token_hash(&cookie_bytes)));
+
+        let both = request_with(&[("cookie", cookie.clone()), ("authorization", bearer)]);
+        assert_eq!(presented_session_hash(&both), Some(token_hash(&bearer_bytes)));
+
+        // A malformed session bearer never falls back to the cookie.
+        let malformed = request_with(&[
+            ("cookie", cookie.clone()),
+            ("authorization", format!("Bearer {SESSION_TOKEN_PREFIX}short")),
+        ]);
+        assert_eq!(presented_session_hash(&malformed), None);
+
+        // Any other Authorization value leaves the cookie in charge, as before.
+        let rpc = request_with(&[
+            ("cookie", cookie),
+            ("authorization", format!("Bearer {RPC_TOKEN_PREFIX}abc")),
+        ]);
+        assert_eq!(presented_session_hash(&rpc), Some(token_hash(&cookie_bytes)));
+    }
+
+    #[test]
+    fn the_activity_origin_is_allowed_only_for_the_configured_app() {
+        let host = ("host", "phim.lvn123.site".to_string());
+        let activity = request_with(&[
+            host.clone(),
+            ("origin", "https://1234567890.discordsays.com".to_string()),
+        ]);
+        assert!(origin_allowed(&activity, Some("1234567890")));
+        assert!(!origin_allowed(&activity, Some("999")));
+        assert!(!origin_allowed(&activity, None));
+
+        let plain_http = request_with(&[
+            host.clone(),
+            ("origin", "http://1234567890.discordsays.com".to_string()),
+        ]);
+        assert!(!origin_allowed(&plain_http, Some("1234567890")));
+        let lookalike = request_with(&[
+            host.clone(),
+            ("origin", "https://1234567890.discordsays.com.evil.example".to_string()),
+        ]);
+        assert!(!origin_allowed(&lookalike, Some("1234567890")));
+        let nested = request_with(&[
+            host.clone(),
+            ("origin", "https://x.1234567890.discordsays.com".to_string()),
+        ]);
+        assert!(!origin_allowed(&nested, Some("1234567890")));
+
+        let same_site = request_with(&[host.clone(), ("origin", "https://phim.lvn123.site".to_string())]);
+        assert!(origin_allowed(&same_site, Some("1234567890")));
+        let foreign = request_with(&[host, ("origin", "https://evil.example".to_string())]);
+        assert!(!origin_allowed(&foreign, Some("1234567890")));
     }
 }
