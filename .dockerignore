@@ -9,3 +9,4 @@ captured_scripts
 web/node_modules
 web/.next
 web/out
+.env
