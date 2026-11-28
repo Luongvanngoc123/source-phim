@@ -445,25 +445,40 @@ export default function AccountPage(): ReactElement {
                 {unlinkBusy ? "Đang hủy..." : "Hủy liên kết"}
               </button>
             </div>
-          ) : discordStatus?.enabled ? (
+          ) : (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-gray-300">
-                Liên kết tài khoản Discord để đồng bộ ảnh đại diện và đăng nhập nhanh.
+                Đăng nhập Discord để liên kết tài khoản, đồng bộ ảnh đại diện và đăng nhập nhanh.
               </p>
-              <a
-                href={discordAuthUrl("link", paths.account)}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4]"
-              >
-                <i className="fa-brands fa-discord text-sm" aria-hidden="true" />
-                <span>Liên kết Discord</span>
-              </a>
+              {discordStatus?.enabled ? (
+                <a
+                  href={discordAuthUrl("link", paths.account)}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4]"
+                >
+                  <i className="fa-brands fa-discord text-sm" aria-hidden="true" />
+                  <span>Đăng nhập Discord</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  title={
+                    discordStatus === null
+                      ? "Đang kiểm tra cấu hình Discord..."
+                      : "Máy chủ chưa có DISCORD_CLIENT_ID và DISCORD_CLIENT_SECRET"
+                  }
+                  className="inline-flex cursor-not-allowed items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white opacity-50"
+                >
+                  <i className="fa-brands fa-discord text-sm" aria-hidden="true" />
+                  <span>Đăng nhập Discord</span>
+                </button>
+              )}
+              {discordStatus && !discordStatus.enabled && (
+                <p className="w-full text-xs text-gray-500">
+                  Nút hoạt động khi máy chủ có DISCORD_CLIENT_ID và DISCORD_CLIENT_SECRET.
+                </p>
+              )}
             </div>
-          ) : (
-            <p className="mt-2.5 text-xs text-gray-400">
-              {discordStatus === null
-                ? "Đang kiểm tra cấu hình Discord..."
-                : "Chức năng liên kết Discord chưa được cấu hình trên máy chủ (cần thiết lập DISCORD_CLIENT_ID và DISCORD_CLIENT_SECRET)."}
-            </p>
           )}
           {user.discord && !user.has_password && (
             <p className="mt-2 text-xs text-amber-300/90">
