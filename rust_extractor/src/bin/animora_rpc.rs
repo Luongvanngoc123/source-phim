@@ -1345,7 +1345,7 @@ fn run() -> Result<(), String> {
     let Settings {
         server,
         token,
-        client_id: mut client_id,
+        mut client_id,
     } = resolve_settings(&cli, &file_cfg, env_token.as_deref(), env_client_id.as_deref());
 
     let Some(token) = token else {
