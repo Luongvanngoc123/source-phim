@@ -182,6 +182,7 @@ Tài khoản do engine quản lý, lưu trong `DATA_DIR/accounts.db` (SQLite, ch
 | `POST` / `DELETE` `/api/me/rpc-token` | Tạo mới hoặc thu hồi mã kết nối cá nhân cho cầu nối Discord Desktop Rich Presence |
 | `POST /api/auth/discord/activity` `{code}` | Đăng nhập bên trong Discord Activity: đổi `code` của `authorize()` lấy access token Discord (không dùng `redirect_uri`), tạo hoặc nhận tài khoản theo Discord ID, trả `access_token`, `session_token` (`avs_sess_…`) và `user`; không đặt cookie |
 | `GET /api/hdx/file?u=&s=&p=` | Phát file HDX nguyên khối qua engine cho Activity (Range, gửi `Referer` của Abyss, giải xáo 64 KiB đầu phía server); chỉ nhận host `*.sssrr.org` |
+| `GET` / `HEAD` `/downloads/<file>` | Tải file có sẵn trong `${DATA_DIR}/downloads/` (chỉ đúng một tên file, không `..`, không file ẩn, không thư mục con). `.exe` trả `application/vnd.microsoft.portable-executable` kèm `Content-Disposition: attachment`; `.sha256`/`.txt` trả `text/plain`; loại khác là `application/octet-stream` tải về. Luôn `Cache-Control: no-cache`; không có file thì `404` JSON. Trang tài khoản dẫn tới `/downloads/animora_rpc.exe` |
 
 - Mật khẩu được băm bằng Argon2id (19 MiB, 2 vòng) với muối ngẫu nhiên; chỉ một phép băm chạy tại một thời điểm để giới hạn RAM.
 - Phiên là 32 byte ngẫu nhiên đặt trong cookie `avs_session` (`HttpOnly`, `SameSite=Lax`, `Secure` khi đi qua HTTPS, 30 ngày); cơ sở dữ liệu chỉ giữ SHA-256 của nó.
@@ -200,11 +201,14 @@ Tài khoản do engine quản lý, lưu trong `DATA_DIR/accounts.db` (SQLite, ch
 
 - Đặt `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET` (và tùy chọn `DISCORD_REDIRECT_URI`, mặc định `https://<host>/api/auth/discord/callback`) trong môi trường / `docker-compose.yml` để bật nút đăng nhập và liên kết Discord. Trên Discord Developer Portal, thêm Redirect URI `https://phim.lvn123.site/api/auth/discord/callback`.
 - Khi xem phim, trình phát cập nhật trạng thái (`PUT /api/me/presence`) để hiện thẻ đang xem (tên phim, tập, thời gian) ngay trong `/tai-khoan` và menu tài khoản.
-- Để trạng thái hiện trực tiếp lên hồ sơ ứng dụng **Discord Desktop** như lúc chơi game (Rich Presence `Watching`, có tên phim, tập, poster và thanh thời gian chạy thực), tạo mã RPC trong `/tai-khoan` rồi chạy binary `animora_rpc` (`cargo build --release --bin animora_rpc`):
-  ```text
-  animora_rpc.exe --server https://phim.lvn123.site --token <avs_rpc_...> --client-id <DISCORD_CLIENT_ID> --init
-  ```
-  Lần đầu `--init` lưu file `animora-rpc.json` cạnh file `.exe`; các lần sau chỉ cần chạy `animora_rpc.exe`.
+- Để trạng thái hiện trực tiếp lên hồ sơ ứng dụng **Discord Desktop** như lúc chơi game (Rich Presence `Watching`, có tên phim, tập, poster và thanh thời gian chạy thực), dùng cầu nối Windows `animora_rpc.exe`:
+  1. Trong `/tai-khoan` (mục "Cầu nối Discord Desktop", `#discord-desktop`), bấm **Tải Animora RPC cho Windows** (`/downloads/animora_rpc.exe`). File chưa được ký số nên Windows SmartScreen sẽ cảnh báo: chọn "More info" → "Run anyway".
+  2. Mở file một lần: nó đăng ký giao thức `animora-rpc://` (đăng ký lại mỗi lần chạy, theo đường dẫn hiện tại của file) rồi chạy nền với biểu tượng ở khay hệ thống. Chưa có mã kết nối thì nó mở `/tai-khoan#discord-desktop`.
+  3. Tạo mã RPC rồi bấm **Kết nối máy tính này**: trình duyệt mở `animora-rpc://setup?server=<origin>&token=<avs_rpc_...>`; cầu nối kiểm tra mã với máy chủ, hỏi xác nhận tên tài khoản, lưu cấu hình và bật tự khởi động cùng Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, giá trị `AnimoraRPC` = `"<exe>" --background`). Mục "Cách thủ công" vẫn có mã và lệnh `animora_rpc.exe --server https://phim.lvn123.site --token <avs_rpc_...> --client-id <DISCORD_CLIENT_ID> --init`.
+  - Menu khay hệ thống (chuột phải): dòng trạng thái, "Mở Animora", "Trang tài khoản", "Ẩn trạng thái trên Discord" (tạm xóa thẻ và ngừng cập nhật), "Khởi động cùng Windows", "Thoát". Chuột trái mở trang web. Dòng lệnh: `--install` đăng ký giao thức và tự khởi động rồi chạy, `--quit` dừng bản đang chạy (xóa thẻ trên Discord trước khi thoát), `--uninstall` gỡ giao thức và tự khởi động. Chỉ chạy một bản mỗi lần.
+  - Cấu hình lưu ở `%APPDATA%\Animora\animora-rpc.json` (file `animora-rpc.json` cũ cạnh `.exe` vẫn được đọc nếu chưa có file mới; `--config <file>` ưu tiên hơn cả hai). Log ở `%LOCALAPPDATA%\Animora\animora-rpc.log` (quá 1 MiB thì giữ 256 KiB cuối, mã `avs_rpc_` được che).
+  - Cầu nối đọc trạng thái từ máy chủ (`GET /api/me/presence`), nên xem trên bất kỳ thiết bị nào, kể cả điện thoại, cũng hiện lên Discord miễn là máy tính đang bật và cầu nối đang chạy.
+  - Bản dựng: `cargo build --release --bin animora_rpc`; đặt file `.exe` vào `${DATA_DIR}/downloads/animora_rpc.exe` trên máy chủ để trang tài khoản tải được.
 
 **Discord Activity (chạy Animora ngay trong Discord, không cần cài gì):** web tự nhận ra khi được Discord nạp trong iframe tại `https://<DISCORD_CLIENT_ID>.discordsays.com` với query `frame_id` (`web/lib/discordActivity.ts`), tự đăng nhập bằng tài khoản Discord đang mở Activity (Embedded App SDK 2.5.0: `authorize` với `identify` + `rpc.activities.write`, rồi `POST /api/auth/discord/activity`, rồi `authenticate`), dùng Bearer session thay cookie, và đặt Rich Presence `Watching` qua `setActivity`: tên phim, tập, poster, đồng hồ chạy theo vị trí xem, "Tạm dừng" khi dừng, "Đang chọn phim" khi rời trang xem. Discord chỉ cho khoảng 5 lần cập nhật trong 20 giây nên web gửi tối đa 1 lần mỗi 5 giây.
 

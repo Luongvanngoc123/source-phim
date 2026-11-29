@@ -304,6 +304,72 @@ fn send_file_response(
     let _ = stream.flush();
 }
 
+/// The single file name a `/downloads/<file>` request names, under the static-path rules.
+/// Quotes and control characters are refused because the name is echoed in a header.
+fn download_file_name(request_path: &str) -> Option<String> {
+    let rest = request_path.strip_prefix("/downloads")?;
+    let mut segments = decode_static_path(rest)?;
+    if segments.len() != 1 {
+        return None;
+    }
+    let name = segments.pop()?;
+    if name.chars().any(|c| c == '"' || c.is_control()) {
+        return None;
+    }
+    Some(name)
+}
+
+fn resolve_download(root: &Path, request_path: &str) -> Option<(PathBuf, String)> {
+    let name = download_file_name(request_path)?;
+    let path = canonical_file_inside(root, &root.join(&name))?;
+    Some((path, name))
+}
+
+fn send_download_response(mut stream: TcpStream, path: &Path, name: &str, head_only: bool) {
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (content_type, attachment) = match extension.as_str() {
+        "exe" => ("application/vnd.microsoft.portable-executable", true),
+        "sha256" | "txt" => ("text/plain; charset=utf-8", false),
+        _ => ("application/octet-stream", true),
+    };
+    let disposition = if attachment {
+        format!("Content-Disposition: attachment; filename=\"{name}\"\r\n")
+    } else {
+        String::new()
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         {disposition}\
+         Cache-Control: no-cache\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\r\n",
+        metadata.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if !head_only {
+        if let Ok(mut body) = fs::File::open(path) {
+            let _ = std::io::copy(&mut body, &mut stream);
+        }
+    }
+    let _ = stream.flush();
+}
+
+/// Directory holding the account store and the `downloads/` folder.
+fn data_dir() -> PathBuf {
+    env::var_os("DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./data"))
+}
+
 fn parse_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -1626,8 +1692,8 @@ fn handle_client(
                     "/api/stream?url=<watch_url>",
                     "/api/hdx?o=<host>&pa=<path>&s=<size>&p=<chunk>",
                     "/api/hdx/file?u=<url>&s=<size>&p=<part_size>",
-                    "/api/playlist.m3u8?url=<watch_or_player_url>",
-                    "/api/extract?url=<watch_or_player_url>"
+                    "/api/extract?url=<watch_or_player_url>",
+                    "/downloads/animora_rpc.exe"
                 ]
             })
             .to_string();
@@ -1844,6 +1910,25 @@ fn handle_client(
                 }
             }
         }
+        p if may_serve_files && (p == "/downloads" || p.starts_with("/downloads/")) => {
+            if let Some((file, name)) = resolve_download(&data_dir().join("downloads"), p) {
+                send_download_response(stream, &file, &name, head_only);
+            } else {
+                let body = json!({
+                    "success": false,
+                    "error": "Not Found",
+                    "docs": "https://cdn1.lvn123.site/hdsd"
+                })
+                .to_string();
+                send_response_with_head(
+                    stream,
+                    "404 Not Found",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    head_only,
+                );
+            }
+        }
         _ => {
             if let Some(root) = web_root.as_ref().filter(|_| {
                 may_serve_files && path != "/api" && !path.starts_with("/api/")
@@ -1925,9 +2010,7 @@ fn run_server(bind_addr: &str) {
         )
     });
     let web_root = configured_web_root();
-    let data_dir = env::var_os("DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./data"));
+    let data_dir = data_dir();
     let account_store = match store::AccountStore::open(&data_dir) {
         Ok(store) => Some(Arc::new(store)),
         Err(error) => {
@@ -2064,6 +2147,32 @@ mod tests {
         fs::write(root.join("phim/[slug].html"), b"film").expect("write film");
         fs::write(root.join("phim/[slug]/[tap].html"), b"episode").expect("write episode");
         root
+    }
+
+    #[test]
+    fn download_names_are_single_safe_segments() {
+        assert_eq!(
+            download_file_name("/downloads/animora_rpc.exe").as_deref(),
+            Some("animora_rpc.exe")
+        );
+        for rejected in [
+            "/downloads/../x",
+            "/downloads/%2E%2E/x",
+            "/downloads/.env",
+            "/downloads/a/b",
+            "/downloads/a%2Fb",
+            "/downloads/",
+            "/downloads",
+            "/downloads/a%22b",
+        ] {
+            assert_eq!(download_file_name(rejected), None, "{rejected}");
+        }
+        let root = test_root();
+        let downloads = root.join("dl");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::write(downloads.join("animora_rpc.exe"), b"MZ").unwrap();
+        assert!(resolve_download(&downloads, "/downloads/animora_rpc.exe").is_some());
+        assert!(resolve_download(&downloads, "/downloads/missing.exe").is_none());
     }
 
     #[test]

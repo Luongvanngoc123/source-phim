@@ -22,6 +22,7 @@ import {
 } from "@/lib/account";
 import type { DiscordStatus, PresenceResponse } from "@/lib/account";
 import { paths } from "@/lib/paths";
+import { isDiscordActivity } from "@/lib/discordActivity";
 
 interface ProfileFields {
   display_name: string;
@@ -271,6 +272,10 @@ export default function AccountPage(): ReactElement {
   const rpcCommand = freshRpcToken
     ? `animora_rpc.exe --server ${origin} --token ${freshRpcToken} --client-id ${resolvedClientId} --init`
     : "";
+  const rpcSetupUrl = freshRpcToken
+    ? `animora-rpc://setup?server=${encodeURIComponent(origin)}&token=${freshRpcToken}`
+    : "";
+  const showRpcBridge = !isDiscordActivity();
 
   return (
     <AccountShell>
@@ -488,8 +493,9 @@ export default function AccountPage(): ReactElement {
           )}
         </div>
 
-        {/* Discord Desktop RPC Bridge */}
-        <div className="mt-6 border-t border-white/10 pt-5">
+        {/* Discord Desktop RPC Bridge (custom schemes and downloads do not work inside the Activity) */}
+        {showRpcBridge && (
+        <div id="discord-desktop" className="mt-6 scroll-mt-24 border-t border-white/10 pt-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-white">Cầu nối Discord Desktop</h3>
             {user.has_rpc_token && (
@@ -501,12 +507,23 @@ export default function AccountPage(): ReactElement {
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-gray-300">
             Để trạng thái đang xem hiện trực tiếp lên ứng dụng Discord Desktop giống lúc đang chơi
-            game, tạo mã kết nối RPC bên dưới và chạy{" "}
-            <code className="rounded bg-black/30 px-1.5 py-0.5 text-[11px] text-primary">
-              animora_rpc.exe
-            </code>{" "}
-            trên máy.
+            game, tải Animora RPC về máy tính, mở một lần, rồi tạo mã kết nối bên dưới và bấm
+            &quot;Kết nối máy tính này&quot;.
           </p>
+          <div className="mt-3.5">
+            <a
+              href="/downloads/animora_rpc.exe"
+              download
+              className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/5 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/10"
+            >
+              <i className="fa-brands fa-windows text-[12px]" aria-hidden="true" />
+              <span>Tải Animora RPC cho Windows</span>
+            </a>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
+              Chạy nền, hiện biểu tượng ở khay hệ thống, tự khởi động cùng Windows. Xem trên điện
+              thoại vẫn hiện lên Discord khi máy tính đang bật.
+            </p>
+          </div>
           <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
             <button
               type="button"
@@ -537,46 +554,62 @@ export default function AccountPage(): ReactElement {
 
           {freshRpcToken && (
             <div className="mt-4 rounded-lg border border-[#5865F2]/40 bg-[#111214] p-4">
-              <p className="text-xs font-medium text-amber-300">
+              <a
+                href={rpcSetupUrl}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4]"
+              >
+                <i className="fa-solid fa-desktop text-[11px]" aria-hidden="true" />
+                <span>Kết nối máy tính này</span>
+              </a>
+              <p className="mt-1.5 text-[11px] text-gray-400">
+                Cần đã tải và mở Animora RPC một lần trên máy.
+              </p>
+              <p className="mt-3 text-xs font-medium text-amber-300">
                 Mã kết nối này chỉ hiển thị một lần — hãy sao chép và lưu lại ngay.
               </p>
-              <div className="mt-3">
-                <span className="block text-[11px] font-medium uppercase tracking-wide text-gray-400">
-                  Mã kết nối RPC
-                </span>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <code className="flex-1 overflow-x-auto rounded bg-[#1E1F22] px-3 py-2 text-xs text-emerald-300">
-                    {freshRpcToken}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void copyText(freshRpcToken, "mã RPC")}
-                    className="shrink-0 rounded-md border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
-                  >
-                    Sao chép
-                  </button>
+              <details className="mt-3">
+                <summary className="cursor-pointer text-xs font-medium text-gray-300 hover:text-white">
+                  Cách thủ công
+                </summary>
+                <div className="mt-3">
+                  <span className="block text-[11px] font-medium uppercase tracking-wide text-gray-400">
+                    Mã kết nối RPC
+                  </span>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <code className="flex-1 overflow-x-auto rounded bg-[#1E1F22] px-3 py-2 text-xs text-emerald-300">
+                      {freshRpcToken}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(freshRpcToken, "mã RPC")}
+                      className="shrink-0 rounded-md border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
+                    >
+                      Sao chép
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="mt-3">
-                <span className="block text-[11px] font-medium uppercase tracking-wide text-gray-400">
-                  Lệnh khởi tạo nhanh
-                </span>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <code className="flex-1 overflow-x-auto whitespace-nowrap rounded bg-[#1E1F22] px-3 py-2 text-xs text-gray-200">
-                    {rpcCommand}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void copyText(rpcCommand, "lệnh khởi chạy")}
-                    className="shrink-0 rounded-md border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
-                  >
-                    Sao chép
-                  </button>
+                <div className="mt-3">
+                  <span className="block text-[11px] font-medium uppercase tracking-wide text-gray-400">
+                    Lệnh khởi tạo nhanh
+                  </span>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <code className="flex-1 overflow-x-auto whitespace-nowrap rounded bg-[#1E1F22] px-3 py-2 text-xs text-gray-200">
+                      {rpcCommand}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(rpcCommand, "lệnh khởi chạy")}
+                      className="shrink-0 rounded-md border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
+                    >
+                      Sao chép
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </details>
             </div>
           )}
         </div>
+        )}
       </div>
 
       <form onSubmit={profile.handleSubmit(saveProfile)} className="mt-10 max-w-xl">
