@@ -3,6 +3,7 @@ import { clearPresence, getProgress, saveProgress, updatePresence } from "@/lib/
 import type { FilmRef, ProgressEntry } from "@/lib/account";
 import { useAuth } from "@/context/AuthContext";
 import { setDiscordPresence } from "@/lib/discordActivity";
+import { isAnimoraApp } from "@/lib/nativeApp";
 
 const STORAGE_KEY = "animora_progress";
 /** The one episode being watched right now, written every second for an exact resume. */
@@ -154,6 +155,11 @@ export function useWatchProgress(
   ready: boolean;
   startAt: number | undefined;
   report(position: number, duration: number, urgent?: boolean, playing?: boolean): void;
+  /**
+   * The position the app's own player stopped at. Saved like a report but never sets
+   * presence: that player reports presence itself and has already cleared it.
+   */
+  recordFinal(position: number, duration: number): void;
 } {
   const { user, loading: authLoading } = useAuth();
   // The saved position belongs to one account (or the browser), film and episode. Readiness
@@ -294,6 +300,34 @@ export function useWatchProgress(
     [flush, scheduleFlush],
   );
 
+  const recordFinal = useCallback(
+    (position: number, duration: number) => {
+      const current = currentRef.current;
+      if (!current.film || !current.episode || !Number.isFinite(position)) return;
+      const entry: ProgressEntry = {
+        film: current.film,
+        episode: current.episode,
+        position: Math.max(0, position),
+        duration: Number.isFinite(duration) ? Math.max(0, duration) : 0,
+        updated_at: Math.floor(Date.now() / 1000),
+      };
+      const owner = current.user ? String(current.user.id) : "local";
+      writeLive(owner, entry);
+      if (writeTimerRef.current !== null) {
+        clearTimeout(writeTimerRef.current);
+        writeTimerRef.current = null;
+      }
+      pendingRef.current = entry;
+      void flush();
+      // Playing the episode again resumes from here.
+      const entryKey = `${owner}:${entry.film.id}:${entry.episode.slug}`;
+      setLoaded((previous) =>
+        previous?.key === entryKey ? { key: entryKey, startAt: resumePosition(entry) } : previous,
+      );
+    },
+    [flush],
+  );
+
   useEffect(() => {
     presenceClosedRef.current = false;
     const onVisibility = () => {
@@ -312,7 +346,8 @@ export function useWatchProgress(
         writeTimerRef.current = null;
       }
       void flush(true);
-      if (currentRef.current.user) {
+      // Inside the app the page never sets presence; the app's player owns it.
+      if (currentRef.current.user && !isAnimoraApp()) {
         void clearPresence(true).catch(() => undefined);
         setDiscordPresence(null);
       }
@@ -333,12 +368,12 @@ export function useWatchProgress(
         writeTimerRef.current = null;
       }
       void flush(true);
-      if (currentRef.current.user) {
+      if (currentRef.current.user && !isAnimoraApp()) {
         void clearPresence(true).catch(() => undefined);
         setDiscordPresence(null);
       }
     };
   }, [flush]);
   const ready = key !== null && loaded?.key === key;
-  return { ready, startAt: ready ? loaded.startAt : undefined, report };
+  return { ready, startAt: ready ? loaded.startAt : undefined, report, recordFinal };
 }

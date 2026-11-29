@@ -235,6 +235,28 @@ Cài đặt trên Discord Developer Portal (cùng app với `DISCORD_CLIENT_ID`)
 
 Giới hạn: trong Activity, HDX nguyên khối đi qua `/api/hdx/file` của engine (tốn băng thông máy chủ), vì service worker không gửi được `Referer` qua proxy của Discord; DU và KKPhim đi thẳng qua proxy của Discord. KKPhim đổi host video thì phải thêm mapping mới ở cả Portal và `ACTIVITY_URL_MAPPINGS`, nếu không video đó bị CSP của Discord chặn. Kiểm thử: khung giả lập Discord (bắt tay SDK, `authorize`/`authenticate`, CSP chỉ cho phép origin của Activity) phát được DU 1080p qua `/ext/lh3` và nhận đúng các lệnh `SET_ACTIVITY`; chưa chạy trong ứng dụng Discord thật.
 
+### Ứng dụng Android (`android/`)
+
+App Android (gói `site.lvn123.animora`, Android 7.0+) mở chính trang `https://phim.lvn123.site` trong WebView, nên giao diện và tài khoản giống hệt web. Riêng việc phát phim được chuyển cho trình phát gốc Media3 ExoPlayer:
+
+- Trang nhận ra app qua user agent ` AnimoraApp/<phiên bản>` và đối tượng `window.AnimoraNative` (`WebViewCompat.addWebMessageListener`, chỉ trang `https://phim.lvn123.site` nói chuyện được với app). Khi bấm phát, trang gửi `{"type":"play","request":…}` (`web/lib/nativeApp.ts`); app trả `player-opened`, rồi `player-closed` với vị trí cuối, `ended` và `next`.
+- DU: playlist HLS của engine (`#EXT-X-BYTERANGE:…@128`, khóa `data:`) phát thẳng, không cần xử lý riêng.
+- HDX nguyên khối: app tự tải từng phần với `Referer` của Abyss và tự giải xáo 64 KiB đầu.
+- HDX kiểu mới (`/sora/`): app tự ký token và tải từng phần 2 MiB **thẳng từ máy lưu trữ**, vì app không gửi `Origin`. Phim không đi qua VPS như bản web.
+- KKPhim: bộ lọc quảng cáo `stripAdBreaks` được viết lại bằng Kotlin, kiểm thử bằng chính các playlist mẫu của web.
+- Trình phát: xoay ngang toàn màn hình, chọn chất lượng (tự bỏ AV1 nếu máy không giải mã được), chạm hai lần để tua ±10 giây, tập tiếp, xem dạng cửa sổ nổi (Android 8+). Tiến độ và trạng thái đang xem được gửi lên máy chủ mỗi 10 giây bằng cookie đăng nhập của WebView, nên cầu nối Discord trên máy tính vẫn hiện được khi xem trên điện thoại.
+
+Build (công cụ cài trong `D:\anime\.toolchain`, không đụng thư mục hệ thống): JDK 21, Android SDK (platform 36, build-tools 36.1.0), Gradle 9.9.3, AGP 9.5.3.
+
+```text
+cd android
+set JAVA_HOME=D:\anime\.toolchain\jdk-21
+set GRADLE_USER_HOME=D:\anime\.toolchain\gradle-home
+gradlew.bat :app:testDebugUnitTest :app:assembleRelease
+```
+
+`android/local.properties` (đường dẫn SDK) và `android/signing.properties` (khóa ký) không nằm trong git. Khóa ký bản phát hành nằm ở `D:\anime\.toolchain\animora-release.jks`; mất khóa này thì bản mới không cài đè được bản cũ, người dùng phải gỡ app rồi cài lại. File APK phát hành được đặt ở `${DATA_DIR}/downloads/animora.apk`; trang tài khoản có nút tải.
+
 ### Đề xuất cho bạn
 
 Khối "Đề xuất cho bạn" ở cuối trang chủ chạy hoàn toàn trong trình duyệt bằng luật, **không dùng mô hình AI nào**: mỗi thể loại của phim đã xem (trọng số 3) và phim đã lưu (trọng số 2) được cộng điểm, điểm giảm dần theo tuổi của lượt xem (còn một nửa sau 14 ngày); các thể loại điểm cao nhất thành các hàng "Vì bạn đã xem ..." và "Vì bạn thích ...", bỏ những phim đã xem, đã lưu hoặc đã hiện ở hàng trước. Người chưa có lịch sử thấy các hàng "Gợi ý hôm nay" theo danh sách thể loại xoay vòng mỗi ngày. Mã nằm ở `web/lib/recommend.ts`.

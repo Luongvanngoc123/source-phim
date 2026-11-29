@@ -336,6 +336,7 @@ fn send_download_response(mut stream: TcpStream, path: &Path, name: &str, head_o
         .to_ascii_lowercase();
     let (content_type, attachment) = match extension.as_str() {
         "exe" => ("application/vnd.microsoft.portable-executable", true),
+        "apk" => ("application/vnd.android.package-archive", true),
         "sha256" | "txt" => ("text/plain; charset=utf-8", false),
         _ => ("application/octet-stream", true),
     };

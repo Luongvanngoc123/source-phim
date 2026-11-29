@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The site's body background and primary accent (app.css). -->
+    <color name="animora_background">#191B24</color>
+    <color name="animora_primary">#FFD875</color>
+    <color name="animora_on_primary">#11131A</color>
+</resources>

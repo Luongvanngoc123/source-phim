@@ -11,6 +11,14 @@ data/
 rust_extractor/data/
 # Secrets for docker compose (DISCORD_CLIENT_SECRET, ...)
 .env
+# Android app build outputs, local SDK path and signing keys
+android/.gradle/
+android/.kotlin/
+android/**/build/
+android/local.properties
+android/signing.properties
+*.jks
+*.keystore
 
 # Large local evidence & test media (>100MB / video files)
 rea_evidence.json

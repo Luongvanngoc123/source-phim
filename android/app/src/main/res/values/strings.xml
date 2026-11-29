@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Animora</string>
+
+    <!-- Shell -->
+    <string name="retry">Thử lại</string>
+    <string name="offline_title">Không tải được trang</string>
+    <string name="offline_message">Kiểm tra kết nối mạng rồi thử lại.</string>
+
+    <!-- Bridge replies to the page -->
+    <string name="bridge_player_unavailable">Không mở được trình phát</string>
+
+    <!-- Player -->
+    <string name="player_back">Quay lại</string>
+    <string name="player_quality">Chất lượng</string>
+    <string name="player_next">Tập tiếp</string>
+    <string name="player_resume">Tiếp tục từ %1$s</string>
+    <string name="player_ads_skipped">Đã bỏ qua %1$s quảng cáo</string>
+    <string name="player_seek_back">−10 giây</string>
+    <string name="player_seek_forward">+10 giây</string>
+    <string name="player_error">Không phát được video (%1$s).</string>
+    <string name="player_error_request">Yêu cầu phát không hợp lệ</string>
+    <string name="player_change_quality">Đổi chất lượng</string>
+    <string name="player_quality_unsupported">%1$s (thiết bị không hỗ trợ)</string>
+    <string name="player_codec_fallback">Thiết bị không phát được %1$s, đã chuyển sang %2$s</string>
+</resources>

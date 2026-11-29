@@ -23,6 +23,7 @@ import {
 import type { DiscordStatus, PresenceResponse } from "@/lib/account";
 import { paths } from "@/lib/paths";
 import { isDiscordActivity } from "@/lib/discordActivity";
+import { isAnimoraApp } from "@/lib/nativeApp";
 
 interface ProfileFields {
   display_name: string;
@@ -276,6 +277,8 @@ export default function AccountPage(): ReactElement {
     ? `animora-rpc://setup?server=${encodeURIComponent(origin)}&token=${freshRpcToken}`
     : "";
   const showRpcBridge = !isDiscordActivity();
+  // The Windows download and the animora-rpc:// link mean nothing inside the Android app.
+  const showWindowsRpc = !isAnimoraApp();
 
   return (
     <AccountShell>
@@ -510,20 +513,38 @@ export default function AccountPage(): ReactElement {
             game, tải Animora RPC về máy tính, mở một lần, rồi tạo mã kết nối bên dưới và bấm
             &quot;Kết nối máy tính này&quot;.
           </p>
-          <div className="mt-3.5">
-            <a
-              href="/downloads/animora_rpc.exe"
-              download
-              className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/5 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/10"
-            >
-              <i className="fa-brands fa-windows text-[12px]" aria-hidden="true" />
-              <span>Tải Animora RPC cho Windows</span>
-            </a>
-            <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
-              Chạy nền, hiện biểu tượng ở khay hệ thống, tự khởi động cùng Windows. Xem trên điện
-              thoại vẫn hiện lên Discord khi máy tính đang bật.
-            </p>
-          </div>
+          {showWindowsRpc && (
+            <div className="mt-3.5">
+              <a
+                href="/downloads/animora_rpc.exe"
+                download
+                className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/5 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/10"
+              >
+                <i className="fa-brands fa-windows text-[12px]" aria-hidden="true" />
+                <span>Tải Animora RPC cho Windows</span>
+              </a>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
+                Chạy nền, hiện biểu tượng ở khay hệ thống, tự khởi động cùng Windows. Xem trên điện
+                thoại vẫn hiện lên Discord khi máy tính đang bật.
+              </p>
+            </div>
+          )}
+          {showWindowsRpc && (
+            <div className="mt-3.5">
+              <a
+                href="/downloads/animora.apk"
+                download
+                className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-white/5 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/10"
+              >
+                <i className="fa-brands fa-android text-[12px]" aria-hidden="true" />
+                <span>Tải ứng dụng Animora cho Android</span>
+              </a>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
+                Giao diện như trang web, trình phát gốc mượt hơn, xem dạng cửa sổ nổi. Cần cho phép
+                cài ứng dụng từ nguồn này khi Android hỏi.
+              </p>
+            </div>
+          )}
           <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
             <button
               type="button"
@@ -554,17 +575,21 @@ export default function AccountPage(): ReactElement {
 
           {freshRpcToken && (
             <div className="mt-4 rounded-lg border border-[#5865F2]/40 bg-[#111214] p-4">
-              <a
-                href={rpcSetupUrl}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4]"
-              >
-                <i className="fa-solid fa-desktop text-[11px]" aria-hidden="true" />
-                <span>Kết nối máy tính này</span>
-              </a>
-              <p className="mt-1.5 text-[11px] text-gray-400">
-                Cần đã tải và mở Animora RPC một lần trên máy.
-              </p>
-              <p className="mt-3 text-xs font-medium text-amber-300">
+              {showWindowsRpc && (
+                <>
+                  <a
+                    href={rpcSetupUrl}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#5865F2] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#4752C4]"
+                  >
+                    <i className="fa-solid fa-desktop text-[11px]" aria-hidden="true" />
+                    <span>Kết nối máy tính này</span>
+                  </a>
+                  <p className="mt-1.5 text-[11px] text-gray-400">
+                    Cần đã tải và mở Animora RPC một lần trên máy.
+                  </p>
+                </>
+              )}
+              <p className={clsx("text-xs font-medium text-amber-300", showWindowsRpc && "mt-3")}>
                 Mã kết nối này chỉ hiển thị một lần — hãy sao chép và lưu lại ngay.
               </p>
               <details className="mt-3">

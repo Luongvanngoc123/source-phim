@@ -10,12 +10,13 @@ import ErrorState from "@/components/State/ErrorState";
 import EmptyState from "@/components/State/EmptyState";
 import LoadingOverlay from "@/components/loading/loader";
 import ProposalGird2 from "@/components/Movie/ProposalGird2";
-import VideoPlayer from "@/components/Player/VideoPlayer";
+import VideoPlayer, { NATIVE_AUTOPLAY_KEY } from "@/components/Player/VideoPlayer";
 import EpisodeList from "@/sections/watch/EpisodeList";
 import { errorMessage } from "@/lib/engine";
 import { findEpisode, getFilm, getRelated, streamUrl } from "@/lib/catalog";
 import { toFilmRef } from "@/lib/account";
 import { useWatchProgress } from "@/lib/progress";
+import { isAnimoraApp } from "@/lib/nativeApp";
 import { paths } from "@/lib/paths";
 import { useAsync } from "@/lib/useAsync";
 
@@ -61,6 +62,19 @@ const XemPhim: NextPage = () => {
       void router.push(paths.watch(slug, nextEpisode.slug), undefined, { scroll: false });
     }
   }, [nextEpisode, router, slug]);
+
+  // The app's player closes when the viewer picks the next episode or it moves on by itself;
+  // the flag makes the next page hand that episode straight back to it.
+  const playNextEpisode = useCallback(() => {
+    if (nextEpisode && isAnimoraApp()) {
+      try {
+        window.sessionStorage.setItem(NATIVE_AUTOPLAY_KEY, nextEpisode.slug);
+      } catch {
+        // Storage can be disabled; the next episode then waits for a tap.
+      }
+    }
+    goToNextEpisode();
+  }, [goToNextEpisode, nextEpisode]);
 
   const onEnded = useCallback(() => {
     if (autoNext) {
@@ -163,8 +177,13 @@ const XemPhim: NextPage = () => {
             startAt={progress.startAt}
             onProgress={progress.report}
             onEnded={onEnded}
-            onNext={nextEpisode ? goToNextEpisode : undefined}
+            onNext={nextEpisode ? playNextEpisode : undefined}
             nextLabel={nextEpisode ? `Tập sau: ${nextEpisode.name}` : undefined}
+            film={toFilmRef(movie)}
+            episode={{ slug: episode.slug, name: episode.name }}
+            autoNext={autoNext}
+            next={nextEpisode ? { slug: nextEpisode.slug, name: nextEpisode.name } : undefined}
+            onNativeClosed={progress.recordFinal}
           />
         </div>
         {/* Its switches are desktop-only, so below that width the bar would be an empty band. */}

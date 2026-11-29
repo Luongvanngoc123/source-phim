@@ -14,6 +14,8 @@ import { stripAdBreaks } from "../../lib/adfilter";
 import { API_BASE, EngineError, getStream } from "../../lib/engine";
 import { defaultSourceIndex, ensureHdxWorker, hdxMediaUrl, isProxyStream } from "../../lib/hdx";
 import { isDiscordActivity } from "../../lib/discordActivity";
+import { isAnimoraApp, NativePlayerError, playNative, type StreamJson } from "../../lib/nativeApp";
+import type { FilmRef } from "../../lib/account";
 import { attachSeekPreview } from "./seekPreview";
 import styles from "./VideoPlayer.module.css";
 
@@ -36,6 +38,9 @@ const STATE_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>';
 const LOADING_ICON = '<span class="avs-player-spinner"></span>';
 
+/** Set to the next episode's slug just before an app auto-advance navigates to it. */
+export const NATIVE_AUTOPLAY_KEY = "animora-native-autoplay";
+
 export interface VideoPlayerProps {
   /** For anime the engine's /api/stream URL, for KKPhim the playlist itself. */
   src: string;
@@ -47,6 +52,12 @@ export interface VideoPlayerProps {
   onEnded?: () => void;
   onNext?: () => void;
   nextLabel?: string;
+  /** The rest is only read inside the Animora app, which plays the episode natively. */
+  film?: FilmRef;
+  episode?: { slug: string; name: string };
+  autoNext?: boolean;
+  next?: { slug: string; name: string };
+  onNativeClosed?: (position: number, duration: number) => void;
 }
 
 function escapeHtml(value: string): string {
@@ -184,7 +195,179 @@ function createTitleLayer(title: string): ArtLayer {
   };
 }
 
-export default function VideoPlayer({
+export default function VideoPlayer(props: VideoPlayerProps): JSX.Element {
+  // The watch page only renders once the router is ready, i.e. never on the server, so this
+  // choice cannot differ between server markup and hydration.
+  if (props.film && props.episode && isAnimoraApp()) {
+    return <NativeVideoPlayer {...props} film={props.film} episode={props.episode} />;
+  }
+  return <WebVideoPlayer {...props} />;
+}
+
+type NativeState =
+  | { phase: "idle" }
+  | { phase: "preparing" }
+  | { phase: "open" }
+  | { phase: "error"; message: string };
+
+function NativeVideoPlayer({
+  src,
+  kind,
+  title,
+  poster,
+  startAt,
+  onNext,
+  film,
+  episode,
+  autoNext,
+  next,
+  onNativeClosed,
+}: VideoPlayerProps & {
+  film: FilmRef;
+  episode: { slug: string; name: string };
+}): JSX.Element {
+  const [state, setState] = useState<NativeState>({ phase: "idle" });
+  const busyRef = useRef(false);
+  const latestRef = useRef({ onNext, onNativeClosed });
+  latestRef.current = { onNext, onNativeClosed };
+
+  const start = async () => {
+    if (busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
+    setState({ phase: "preparing" });
+    try {
+      let stream: StreamJson;
+      if (kind === "engine") {
+        let engineStream;
+        try {
+          engineStream = await getStream(src);
+        } catch (problem) {
+          setState({
+            phase: "error",
+            message:
+              ERROR_TEXT[
+                problem instanceof EngineError && problem.status === 404 ? "not-found" : "no-source"
+              ],
+          });
+          return;
+        }
+        if (engineStream.type === "hls") {
+          stream = {
+            kind: "hls",
+            url: new URL(engineStream.url, window.location.origin).href,
+            adFilter: false,
+          };
+        } else {
+          if (engineStream.sources.length === 0) {
+            setState({ phase: "error", message: ERROR_TEXT["no-source"] });
+            return;
+          }
+          stream = {
+            kind: "hdx",
+            server: engineStream.server,
+            sources: engineStream.sources,
+            defaultIndex: defaultSourceIndex(engineStream.sources),
+          };
+        }
+      } else {
+        stream = { kind: "hls", url: src, adFilter: true };
+      }
+      const closed = await playNative(
+        {
+          film,
+          episode,
+          title,
+          poster: poster ? new URL(poster, window.location.origin).href : null,
+          startAt: typeof startAt === "number" && startAt > 0 ? startAt : null,
+          autoNext: autoNext ?? false,
+          next: next ?? null,
+          stream,
+        },
+        () => setState({ phase: "open" }),
+      );
+      setState({ phase: "idle" });
+      latestRef.current.onNativeClosed?.(closed.position, closed.duration);
+      if (closed.next) {
+        latestRef.current.onNext?.();
+      }
+    } catch (problem) {
+      setState({
+        phase: "error",
+        message: problem instanceof NativePlayerError ? problem.message : ERROR_TEXT.fatal,
+      });
+    } finally {
+      busyRef.current = false;
+    }
+  };
+  const startRef = useRef(start);
+  startRef.current = start;
+
+  // An episode the app's player moved on to starts by itself, once.
+  useEffect(() => {
+    let flagged = false;
+    try {
+      flagged = window.sessionStorage.getItem(NATIVE_AUTOPLAY_KEY) === episode.slug;
+      if (flagged) {
+        window.sessionStorage.removeItem(NATIVE_AUTOPLAY_KEY);
+      }
+    } catch {
+      // Storage can be disabled; the viewer then taps play.
+    }
+    if (flagged) {
+      void startRef.current();
+    }
+  }, [episode.slug]);
+
+  return (
+    <div className={styles.player} data-state={state.phase === "error" ? "error" : "ready"}>
+      <div className="absolute inset-0">
+        {poster ? (
+          <img src={poster} alt="" className="h-full w-full object-cover opacity-60" />
+        ) : null}
+      </div>
+      {state.phase === "idle" && (
+        <button
+          type="button"
+          onClick={() => void start()}
+          className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center text-white"
+          aria-label={`Phát ${title}`}
+        >
+          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-primary text-bg-body shadow-lg md:h-20 md:w-20">
+            <svg viewBox="0 0 24 24" aria-hidden="true" className="ml-1 h-8 w-8 md:h-10 md:w-10">
+              <path fill="currentColor" d="M8 5v14l11-7z" />
+            </svg>
+          </span>
+          <span className="line-clamp-2 text-sm font-medium drop-shadow md:text-base">
+            {title}
+          </span>
+        </button>
+      )}
+      {state.phase === "preparing" && (
+        <div className={styles.overlay} role="status">
+          <span className={styles.spinner} aria-hidden="true" />
+          <span>Đang chuẩn bị tập phim...</span>
+        </div>
+      )}
+      {state.phase === "open" && (
+        <div className={styles.overlay} role="status">
+          <span>Đang phát trong trình phát của ứng dụng</span>
+        </div>
+      )}
+      {state.phase === "error" && (
+        <div className={styles.overlay} role="alert">
+          <p>{state.message}</p>
+          <button type="button" className={styles.retry} onClick={() => void start()}>
+            Thử lại
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WebVideoPlayer({
   src,
   kind,
   title,
