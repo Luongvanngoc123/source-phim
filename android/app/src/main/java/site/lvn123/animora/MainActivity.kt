@@ -77,6 +77,8 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
+        // Debug builds can be inspected from chrome://inspect; release builds cannot.
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         webView.setBackgroundColor(ContextCompat.getColor(this, R.color.animora_background))
         webView.settings.apply {
             javaScriptEnabled = true
