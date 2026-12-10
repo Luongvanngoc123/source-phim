@@ -269,12 +269,14 @@
   padding: 8px 18px;
 }
 
-/* A floating control over the video, clear of the bottom bar, matching the player's chrome. */
+/* A floating control over the video, clear of the bottom bar, matching the player's chrome.
+   It sits in Artplayer's element, above its click mask, bar and spinner, below its notices
+   and settings. */
 .skipButton {
   position: absolute;
   right: 16px;
   bottom: 64px;
-  z-index: 40;
+  z-index: 75;
   display: inline-flex;
   align-items: center;
   gap: 8px;

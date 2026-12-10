@@ -1,5 +1,6 @@
 mod accounts;
 mod http;
+mod mp4index;
 mod skip;
 mod store;
 
@@ -26,7 +27,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,15 @@ const BANNER_RETRY_DELAY: Duration = Duration::from_secs(600);
 const HDX_PART_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const HDX_PART_CACHE_TTL: Duration = Duration::from_secs(600);
 const HDX_OPEN_RANGE_WINDOW: u64 = HDX_CHUNK * 2;
+/// A file's index is about 1 MB for 24 min of 1080p; anything far larger is not one to read.
+const HDX_MAX_MOOV_BYTES: u64 = 32 * 1024 * 1024;
+/// Parsed indexes kept for the files being watched.
+const HDX_INDEX_CACHE_MAX_ENTRIES: usize = 64;
+/// Parts warmed from a jump target: the one it lands in and the next three.
+const HDX_SEEK_WARM_PARTS: u64 = 4;
+
+static HDX_INDEXES: LazyLock<Mutex<HashMap<String, Arc<mp4index::KeyframeIndex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn percent_decode(input: &str) -> String {
     let mut bytes = Vec::with_capacity(input.len());
@@ -1107,6 +1117,100 @@ fn handle_hdx_proxy(
     let _ = stream.flush();
 }
 
+/// `len` bytes of a path-addressed backup file from `start`, through the part cache.
+fn read_hdx_bytes(
+    hdx_cache: &Arc<HdxPartCache>,
+    origin: &str,
+    path: &str,
+    size: u64,
+    chunk: u64,
+    start: u64,
+    len: u64,
+) -> Result<Vec<u8>, String> {
+    let end = start.saturating_add(len).min(size);
+    let mut out = Vec::with_capacity(end.saturating_sub(start) as usize);
+    let mut cursor = start;
+    while cursor < end {
+        let part = cursor / chunk;
+        let part_start = part * chunk;
+        let handle = hdx_cache.get_or_start(origin, path, size, part);
+        let from = (cursor - part_start) as usize;
+        let end_excl = (end.min(part_start + chunk) - part_start) as usize;
+        let before = out.len();
+        handle.write_slice(from, end_excl, &mut out)?;
+        if out.len() - before != end_excl - from {
+            return Err("UPSTREAM_DOWN: Phần phim HDX kết thúc sớm".into());
+        }
+        cursor = part_start + end_excl as u64;
+    }
+    Ok(out)
+}
+
+/// The keyframe index of a backup file, read once from its `moov` box and kept.
+fn hdx_keyframe_index(
+    hdx_cache: &Arc<HdxPartCache>,
+    origin: &str,
+    path: &str,
+    size: u64,
+    chunk: u64,
+) -> Result<Arc<mp4index::KeyframeIndex>, String> {
+    let key = format!("{origin}|{path}|{size}");
+    if let Some(index) = HDX_INDEXES.lock().unwrap().get(&key) {
+        return Ok(Arc::clone(index));
+    }
+    let not_mp4 = || "UPSTREAM_DOWN: Không đọc được mục lục video HDX".to_string();
+    let mut read_error = None;
+    let (moov_at, moov_size) = mp4index::find_moov(size, |at, len| {
+        read_hdx_bytes(hdx_cache, origin, path, size, chunk, at, len as u64)
+            .map_err(|err| read_error = Some(err))
+            .ok()
+    })
+    .ok_or_else(|| read_error.take().unwrap_or_else(not_mp4))?;
+    if moov_size > HDX_MAX_MOOV_BYTES {
+        return Err(not_mp4());
+    }
+    let moov = read_hdx_bytes(hdx_cache, origin, path, size, chunk, moov_at, moov_size)?;
+    let header_len = if u32::from_be_bytes([moov[0], moov[1], moov[2], moov[3]]) == 1 { 16 } else { 8 };
+    let index = Arc::new(mp4index::KeyframeIndex::parse(&moov[header_len..]).ok_or_else(not_mp4)?);
+    let mut indexes = HDX_INDEXES.lock().unwrap();
+    if indexes.len() >= HDX_INDEX_CACHE_MAX_ENTRIES {
+        indexes.clear();
+    }
+    indexes.insert(key, Arc::clone(&index));
+    Ok(index)
+}
+
+/// Where a jump to `t` seconds starts reading a backup file: `{offset, part}`.
+///
+/// Unless `warm=0`, the parts from there are fetched now, so a skip lands on bytes that are
+/// already arriving instead of a part nobody has asked the slow storage host for yet.
+fn handle_hdx_seek(query: &str, hdx_cache: &Arc<HdxPartCache>) -> Result<Value, String> {
+    let (Some(origin), Some(path), Some(size), Some(chunk), Some(time)) = (
+        parse_query_param(query, "o"),
+        parse_query_param(query, "pa"),
+        parse_query_param(query, "s").and_then(|v| v.parse::<u64>().ok()),
+        parse_query_param(query, "p").and_then(|v| v.parse::<u64>().ok()),
+        parse_query_param(query, "t").and_then(|v| v.parse::<f64>().ok()).filter(|t| t.is_finite()),
+    ) else {
+        return Err("BAD_REQUEST: Thiếu tham số nguồn phát hoặc thời điểm".into());
+    };
+    if !hdx_params_ok(&origin, &path, size, chunk) {
+        return Err("BAD_REQUEST: Tham số nguồn phát không hợp lệ".into());
+    }
+    let index = hdx_keyframe_index(hdx_cache, &origin, &path, size, chunk)?;
+    let offset = index.offset_at(time).min(size - 1);
+    let part = offset / chunk;
+    if parse_query_param(query, "warm").as_deref() != Some("0") {
+        let last_part = (size - 1) / chunk;
+        // The landing part is wanted for sure; the ones after it share the prefetch budget.
+        drop(hdx_cache.get_or_start(&origin, &path, size, part));
+        for next in (part + 1)..(part + HDX_SEEK_WARM_PARTS).min(last_part + 1) {
+            hdx_cache.prefetch(origin.clone(), path.clone(), size, next);
+        }
+    }
+    Ok(json!({ "success": true, "offset": offset, "part": part }))
+}
+
 /// Read an HDX whole-file source for the Discord Activity.
 ///
 /// Inside the Activity every request goes through Discord's proxy, so the browser cannot send
@@ -1985,6 +2089,10 @@ fn handle_client(
                 head_only,
                 hdx_cache,
             );
+        }
+        "/api/hdx/seek" => {
+            let body = handle_hdx_seek(query, &hdx_cache).map(|value| value.to_string());
+            send_json_result_with_head(stream, body, head_only);
         }
         "/api/hdx/file" => {
             handle_hdx_file(stream, query, request.header("range"), head_only);

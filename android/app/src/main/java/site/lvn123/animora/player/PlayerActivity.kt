@@ -75,6 +75,8 @@ class PlayerActivity : ComponentActivity() {
         private const val NOTICE_MS = 3_000L
         private const val SKIP_POLL_MS = 500L
         private const val SKIP_UNDO_MS = 5_000L
+        /** How long before a skippable segment its jump target starts loading. */
+        private const val SKIP_WARM_LEAD_SEC = 10.0
         private const val MAX_PIP_RATIO = 2.39f
 
         // Start after ~1 s of media instead of 2.5 s, keep up to 90 s ahead for slow hosts, and
@@ -117,6 +119,8 @@ class PlayerActivity : ComponentActivity() {
     private var errorShown = false
     private val autoSkipped = HashSet<SkipSegment>()
     private var undoFromMs = -1L
+    /** Jump targets already warmed, per source, so each is asked for once. */
+    private val warmedJumps = HashSet<String>()
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -168,7 +172,7 @@ class PlayerActivity : ComponentActivity() {
         hideSystemBars()
 
         val userAgent = WebSettings.getDefaultUserAgent(this) + BridgeProtocol.userAgentSuffix(BuildConfig.VERSION_NAME)
-        mediaSources = AnimoraMediaSources(this, userAgent)
+        mediaSources = AnimoraMediaSources(this, userAgent, BuildConfig.SITE_ORIGIN)
         reporter = WatchReporter(
             siteOrigin = BuildConfig.SITE_ORIGIN,
             userAgent = userAgent,
@@ -453,6 +457,7 @@ class PlayerActivity : ComponentActivity() {
     private fun updateSkip() {
         if (closed || !::player.isInitialized) return
         val positionSec = player.currentPosition / 1000.0
+        warmJumpTargets(positionSec)
         val segment = SkipSegments.segmentAt(positionSec, request.skipSegments)
         if (segment == null) {
             // Keep a pending undo affordance visible until its own timer clears it.
@@ -469,10 +474,30 @@ class PlayerActivity : ComponentActivity() {
         showSkipButton(segment)
     }
 
+    /**
+     * A skip on a part-by-part backup file lands on parts nobody has fetched yet; asking for them
+     * from shortly before the segment means they are arriving when the jump comes.
+     */
+    private fun warmJumpTargets(positionSec: Double) {
+        val durationSec = player.duration.takeIf { it != C.TIME_UNSET }?.div(1000.0)
+        for (segment in request.skipSegments) {
+            // A jump to the very end just finishes the episode: nothing there to warm.
+            if (durationSec != null && segment.end >= durationSec - 2) continue
+            if (positionSec < segment.start - SKIP_WARM_LEAD_SEC || positionSec >= segment.end) continue
+            if (warmedJumps.add("$hdxIndex|${segment.end}")) mediaSources.warmJump(segment.end)
+        }
+    }
+
     private fun showSkipButton(segment: SkipSegment) {
         handler.removeCallbacks(hideSkip)
         undoFromMs = -1L
-        skipButton.text = getString(R.string.player_skip_intro)
+        skipButton.text = getString(
+            when (segment.type) {
+                "outro" -> R.string.player_skip_outro
+                "recap" -> R.string.player_skip_recap
+                else -> R.string.player_skip_intro
+            },
+        )
         skipButton.setOnClickListener {
             player.seekTo((segment.end * 1000).toLong())
             skipButton.visibility = View.GONE

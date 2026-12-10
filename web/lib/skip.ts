@@ -17,8 +17,13 @@ interface SkipResponse {
 /** localStorage flag for auto-skip; default OFF. Shared by the player and the native bridge. */
 export const SKIP_AUTO_KEY = "animora-skip-auto";
 
-/** The player's floating control labels. */
-export const SKIP_LABEL = "Bỏ qua giới thiệu";
+/** The player's floating control labels, per kind of segment. */
+export const SKIP_LABELS: Record<SkipSegment["type"], string> = {
+  intro: "Bỏ qua giới thiệu",
+  recap: "Bỏ qua tóm tắt",
+  outro: "Bỏ qua đoạn kết",
+};
+export const SKIP_AUTO_LABEL = "Tự động bỏ qua giới thiệu, đoạn kết";
 export const SKIP_UNDO_LABEL = "Hoàn tác";
 
 const SEGMENT_TYPES: Record<string, true> = { intro: true, recap: true, outro: true };

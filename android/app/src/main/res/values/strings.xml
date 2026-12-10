@@ -24,5 +24,7 @@
     <string name="player_quality_unsupported">%1$s (thiết bị không hỗ trợ)</string>
     <string name="player_codec_fallback">Thiết bị không phát được %1$s, đã chuyển sang %2$s</string>
     <string name="player_skip_intro">Bỏ qua giới thiệu</string>
+    <string name="player_skip_recap">Bỏ qua tóm tắt</string>
+    <string name="player_skip_outro">Bỏ qua đoạn kết</string>
     <string name="player_skip_undo">Hoàn tác</string>
 </resources>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type JSX } from "react";
+import { createPortal } from "react-dom";
 import Artplayer, { type Option as ArtOption } from "artplayer";
 import vi from "artplayer/i18n/vi";
 import type Hls from "hls.js";
@@ -17,7 +18,8 @@ import { isDiscordActivity } from "../../lib/discordActivity";
 import { isAnimoraApp, NativePlayerError, playNative, type StreamJson } from "../../lib/nativeApp";
 import {
   SKIP_AUTO_KEY,
-  SKIP_LABEL,
+  SKIP_AUTO_LABEL,
+  SKIP_LABELS,
   SKIP_UNDO_LABEL,
   type SkipSegment,
 } from "../../lib/skip";
@@ -78,6 +80,9 @@ function readAutoSkip(): boolean {
     return false;
   }
 }
+
+/** How long before a skippable segment its jump target starts loading. */
+const SKIP_WARM_LEAD_SECONDS = 10;
 
 /** The segment the position sits inside, or null. */
 function segmentAt(time: number, segments: SkipSegment[]): SkipSegment | null {
@@ -447,6 +452,8 @@ function WebVideoPlayer({
   segmentsRef.current = skipSegments ?? [];
   const [activeSegment, setActiveSegment] = useState<SkipSegment | null>(null);
   const [undo, setUndo] = useState<{ to: number } | null>(null);
+  // Artplayer's own element: what it puts in fullscreen, so controls over the video live in it.
+  const [overlayHost, setOverlayHost] = useState<HTMLElement | null>(null);
   const seekRef = useRef<((time: number) => void) | null>(null);
 
   useEffect(() => {
@@ -484,11 +491,37 @@ function WebVideoPlayer({
       }
     };
     seekRef.current = seek;
+    // Jump targets already asked for, so each is warmed once per file.
+    const warmedTargets = new Set<string>();
+    // A skip on a proxied file lands on a part the slow storage host has not been asked for;
+    // asking from shortly before the segment means the bytes are arriving when the jump comes.
+    const warmJumpTargets = (video: HTMLVideoElement) => {
+      const url = art?.url ?? "";
+      if (!url.includes("/api/hdx?")) {
+        return;
+      }
+      for (const segment of segmentsRef.current) {
+        const target = segment.end + 0.1;
+        const nearEnd = Number.isFinite(video.duration) && target >= video.duration - 2;
+        const ahead = video.currentTime >= segment.start - SKIP_WARM_LEAD_SECONDS;
+        if (nearEnd || !ahead || video.currentTime >= segment.end) {
+          continue;
+        }
+        const key = `${url}|${target}`;
+        if (warmedTargets.has(key)) {
+          continue;
+        }
+        warmedTargets.add(key);
+        const seekUrl = `${url.replace("/api/hdx?", "/api/hdx/seek?")}&t=${target.toFixed(1)}`;
+        void fetch(seekUrl).catch(() => undefined);
+      }
+    };
     const checkSkip = () => {
       const video = art?.video;
       if (!video || !Number.isFinite(video.currentTime)) {
         return;
       }
+      warmJumpTargets(video);
       const segment = segmentAt(video.currentTime, segmentsRef.current);
       setActiveSegment(segment);
       if (!segment || !autoSkip) {
@@ -747,7 +780,7 @@ function WebVideoPlayer({
           settings: [
             {
               name: "skip-auto",
-              html: `${SKIP_LABEL} tự động`,
+              html: SKIP_AUTO_LABEL,
               tooltip: autoSkip ? "Bật" : "Tắt",
               switch: autoSkip,
               onSwitch(item) {
@@ -848,6 +881,7 @@ function WebVideoPlayer({
           },
         };
         art = new Artplayer(options);
+        setOverlayHost(art.template.$player);
         detachSeekPreview = attachSeekPreview({
           art,
           src: previewUrl,
@@ -911,6 +945,7 @@ function WebVideoPlayer({
       seekRef.current = null;
       setActiveSegment(null);
       setUndo(null);
+      setOverlayHost(null);
     };
   }, [kind, poster, retryCount, src, title]);
 
@@ -919,16 +954,8 @@ function WebVideoPlayer({
     setRetryCount((count) => count + 1);
   };
 
-  return (
-    <div ref={rootRef} className={styles.player} data-state={state} tabIndex={0}>
-      {/* The player library rebuilds this element's content, so React renders nothing in it. */}
-      <div ref={containerRef} className={styles.stage} />
-      {state === "preparing" && (
-        <div className={styles.overlay} role="status">
-          <span className={styles.spinner} aria-hidden="true" />
-          <span>Đang chuẩn bị tập phim...</span>
-        </div>
-      )}
+  const floatingControls = (
+    <>
       {activeSegment && (
         <button
           type="button"
@@ -939,7 +966,7 @@ function WebVideoPlayer({
           }}
         >
           <i className="fa-solid fa-forward" aria-hidden="true" />
-          <span>{SKIP_LABEL}</span>
+          <span>{SKIP_LABELS[activeSegment.type]}</span>
         </button>
       )}
       {undo && (
@@ -955,6 +982,20 @@ function WebVideoPlayer({
           <span>{SKIP_UNDO_LABEL}</span>
         </button>
       )}
+    </>
+  );
+
+  return (
+    <div ref={rootRef} className={styles.player} data-state={state} tabIndex={0}>
+      {/* The player library rebuilds this element's content, so React renders nothing in it. */}
+      <div ref={containerRef} className={styles.stage} />
+      {state === "preparing" && (
+        <div className={styles.overlay} role="status">
+          <span className={styles.spinner} aria-hidden="true" />
+          <span>Đang chuẩn bị tập phim...</span>
+        </div>
+      )}
+      {overlayHost ? createPortal(floatingControls, overlayHost) : floatingControls}
       {state === "error" && (
         <div className={styles.overlay} role="alert">
           <p>{ERROR_TEXT[error ?? "fatal"]}</p>
