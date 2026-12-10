@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use md5::{Digest, Md5};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
@@ -76,10 +76,11 @@ pub fn sora_token(path: &str, part: u64, size: u64) -> String {
 static SORA_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::AgentBuilder::new()
         .user_agent(DEFAULT_UA)
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .max_idle_connections(64)
-        .max_idle_connections_per_host(16)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(20))
+        .timeout_write(Duration::from_secs(15))
+        .max_idle_connections(128)
+        .max_idle_connections_per_host(32)
         .build()
 });
 
@@ -87,7 +88,170 @@ pub fn shared_sora_agent() -> &'static ureq::Agent {
     &SORA_AGENT
 }
 
-type Flight = (Mutex<Option<Result<Arc<Vec<u8>>, String>>>, Condvar);
+const MAX_CONCURRENT_PREFETCHES: usize = 12;
+
+struct PartProgress {
+    buf: Vec<u8>,
+    completed: Option<Arc<Vec<u8>>>,
+    done: bool,
+    error: Option<String>,
+}
+
+impl PartProgress {
+    fn as_slice(&self) -> &[u8] {
+        self.completed
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(&self.buf)
+    }
+}
+
+/// In-flight progressive download buffer for one HDX `/sora/` part.
+pub struct StreamingPart {
+    progress: Mutex<PartProgress>,
+    condvar: Condvar,
+}
+
+impl StreamingPart {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            progress: Mutex::new(PartProgress {
+                buf: Vec::with_capacity(capacity),
+                completed: None,
+                done: false,
+                error: None,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    pub fn push_bytes(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut progress = self.progress.lock().unwrap();
+        progress.buf.extend_from_slice(chunk);
+        self.condvar.notify_all();
+    }
+
+    fn finish_ok(&self) -> Arc<Vec<u8>> {
+        let mut progress = self.progress.lock().unwrap();
+        let bytes = Arc::new(std::mem::take(&mut progress.buf));
+        progress.completed = Some(Arc::clone(&bytes));
+        progress.done = true;
+        self.condvar.notify_all();
+        bytes
+    }
+
+    fn finish_ok_arc(&self, bytes: Arc<Vec<u8>>) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.buf.clear();
+        progress.completed = Some(bytes);
+        progress.done = true;
+        self.condvar.notify_all();
+    }
+
+    fn finish_err(&self, err: String) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.error = Some(err);
+        progress.done = true;
+        self.condvar.notify_all();
+    }
+
+    fn wait_complete(&self) -> Result<Arc<Vec<u8>>, String> {
+        let mut progress = self.progress.lock().unwrap();
+        while !progress.done {
+            progress = self.condvar.wait(progress).unwrap();
+        }
+        if let Some(err) = &progress.error {
+            return Err(err.clone());
+        }
+        Ok(progress
+            .completed
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(progress.buf.clone())))
+    }
+}
+
+/// Handle to either a fully cached part or an actively streaming in-flight part.
+pub enum PartHandle {
+    Ready(Arc<Vec<u8>>),
+    Streaming(Arc<StreamingPart>),
+}
+
+impl PartHandle {
+    pub fn wait_first_byte(&self) -> Result<(), String> {
+        match self {
+            Self::Ready(_) => Ok(()),
+            Self::Streaming(sp) => {
+                let mut progress = sp.progress.lock().unwrap();
+                while progress.as_slice().is_empty() && !progress.done && progress.error.is_none() {
+                    progress = sp.condvar.wait(progress).unwrap();
+                }
+                if progress.as_slice().is_empty() {
+                    if let Some(err) = &progress.error {
+                        return Err(err.clone());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn write_slice<W: Write>(
+        &self,
+        from: usize,
+        end_excl: usize,
+        out: &mut W,
+    ) -> Result<(), String> {
+        if from >= end_excl {
+            return Ok(());
+        }
+        match self {
+            Self::Ready(bytes) => {
+                if from >= bytes.len() {
+                    return Ok(());
+                }
+                let end = end_excl.min(bytes.len());
+                for chunk in bytes[from..end].chunks(65_536) {
+                    out.write_all(chunk).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            Self::Streaming(sp) => {
+                let mut cursor = from;
+                let mut scratch = [0_u8; 65_536];
+                while cursor < end_excl {
+                    let take_len = {
+                        let mut progress = sp.progress.lock().unwrap();
+                        while progress.as_slice().len() <= cursor
+                            && !progress.done
+                            && progress.error.is_none()
+                        {
+                            progress = sp.condvar.wait(progress).unwrap();
+                        }
+                        let slice = progress.as_slice();
+                        if slice.len() <= cursor {
+                            if let Some(err) = &progress.error {
+                                return Err(err.clone());
+                            }
+                            break;
+                        }
+                        let avail = slice.len().min(end_excl) - cursor;
+                        let n = avail.min(scratch.len());
+                        scratch[..n].copy_from_slice(&slice[cursor..cursor + n]);
+                        n
+                    };
+                    out.write_all(&scratch[..take_len])
+                        .map_err(|e| e.to_string())?;
+                    cursor += take_len;
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 struct CacheEntry {
     bytes: Arc<Vec<u8>>,
@@ -97,11 +261,11 @@ struct CacheEntry {
 
 struct CacheState {
     entries: HashMap<String, CacheEntry>,
-    in_flight: HashMap<String, Arc<Flight>>,
+    in_flight: HashMap<String, Arc<StreamingPart>>,
     total_bytes: usize,
 }
 
-/// Bounded, expiring cache for HDX parts with single-flight fetch deduplication.
+/// Bounded, expiring cache for HDX parts with single-flight progressive streaming.
 pub struct HdxPartCache {
     state: Mutex<CacheState>,
     max_bytes: usize,
@@ -171,6 +335,132 @@ impl HdxPartCache {
         );
     }
 
+    fn remove_in_flight_slot(&self, key: &str, slot: &Arc<StreamingPart>) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state
+            .in_flight
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            state.in_flight.remove(key);
+        }
+    }
+
+    fn try_acquire_prefetch_slot(&self) -> bool {
+        loop {
+            let active = self.active_prefetches.load(Ordering::Acquire);
+            if active >= MAX_CONCURRENT_PREFETCHES {
+                return false;
+            }
+            if self
+                .active_prefetches
+                .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn start_streaming_internal<F>(
+        self: &Arc<Self>,
+        key: &str,
+        is_prefetch: bool,
+        producer: F,
+    ) -> Option<PartHandle>
+    where
+        F: FnOnce(&StreamingPart) -> Result<(), String> + Send + 'static,
+    {
+        let now = Instant::now();
+        let slot = {
+            let mut state = self.state.lock().unwrap();
+            self.remove_expired(&mut state, now);
+            if let Some(entry) = state.entries.get_mut(key) {
+                if !is_prefetch {
+                    entry.last_used = now;
+                }
+                return Some(PartHandle::Ready(Arc::clone(&entry.bytes)));
+            }
+            if let Some(slot) = state.in_flight.get(key) {
+                return Some(PartHandle::Streaming(Arc::clone(slot)));
+            }
+            if is_prefetch && !self.try_acquire_prefetch_slot() {
+                return None;
+            }
+            let slot = Arc::new(StreamingPart::with_capacity(SORA_CHUNK as usize));
+            state.in_flight.insert(key.to_string(), Arc::clone(&slot));
+            slot
+        };
+
+        let guard = DetachedStreamingGuard {
+            cache: Arc::clone(self),
+            key: key.to_string(),
+            slot: Arc::clone(&slot),
+            is_prefetch,
+            completed: false,
+        };
+        let _ = thread::Builder::new().spawn(move || {
+            let mut guard = guard;
+            match producer(&guard.slot) {
+                Ok(()) => {
+                    let bytes = guard.slot.finish_ok();
+                    let mut state = guard.cache.state.lock().unwrap();
+                    if state
+                        .in_flight
+                        .get(&guard.key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &guard.slot))
+                    {
+                        state.in_flight.remove(&guard.key);
+                    }
+                    guard
+                        .cache
+                        .cache_insert(&mut state, guard.key.clone(), bytes, Instant::now());
+                    guard.completed = true;
+                }
+                Err(err) => {
+                    guard.slot.finish_err(err);
+                    guard.cache.remove_in_flight_slot(&guard.key, &guard.slot);
+                    guard.completed = true;
+                }
+            }
+        });
+
+        Some(PartHandle::Streaming(slot))
+    }
+
+    pub fn start_with<F>(self: &Arc<Self>, key: &str, producer: F) -> PartHandle
+    where
+        F: FnOnce(&StreamingPart) -> Result<(), String> + Send + 'static,
+    {
+        self.start_streaming_internal(key, false, producer)
+            .expect("non-prefetch start always yields a handle")
+    }
+
+    pub fn get_or_start(
+        self: &Arc<Self>,
+        origin: &str,
+        path: &str,
+        size: u64,
+        part: u64,
+    ) -> PartHandle {
+        let key = format!("{origin}|{path}|{size}|{part}");
+        let origin_owned = origin.to_string();
+        let path_owned = path.to_string();
+        self.start_with(&key, move |sp| {
+            stream_sora_part_into(
+                shared_sora_agent(),
+                &origin_owned,
+                &path_owned,
+                size,
+                part,
+                sp,
+            )
+        })
+    }
+
     pub fn get_or_fetch_with<F>(&self, key: &str, fetcher: F) -> Result<Arc<Vec<u8>>, String>
     where
         F: FnOnce() -> Result<Vec<u8>, String>,
@@ -186,40 +476,44 @@ impl HdxPartCache {
             if let Some(slot) = state.in_flight.get(key) {
                 (Arc::clone(slot), false)
             } else {
-                let slot = Arc::new((Mutex::new(None), Condvar::new()));
+                let slot = Arc::new(StreamingPart::with_capacity(0));
                 state.in_flight.insert(key.to_string(), Arc::clone(&slot));
                 (slot, true)
             }
         };
 
         if !leader {
-            let (result, condvar) = (&slot.0, &slot.1);
-            let mut result = result.lock().unwrap();
-            while result.is_none() {
-                result = condvar.wait(result).unwrap();
-            }
-            return result.as_ref().cloned().unwrap();
+            return slot.wait_complete();
         }
 
-        let mut cleanup = InFlightGuard {
+        let mut cleanup = BorrowedStreamingGuard {
             cache: self,
             key: key.to_string(),
             slot: Arc::clone(&slot),
             completed: false,
         };
-        let result = fetcher().map(Arc::new);
-        let mut state = self.state.lock().unwrap();
-        state.in_flight.remove(key);
-        if let Ok(bytes) = &result {
-            self.cache_insert(&mut state, key.to_string(), Arc::clone(bytes), Instant::now());
+        match fetcher().map(Arc::new) {
+            Ok(bytes) => {
+                slot.finish_ok_arc(Arc::clone(&bytes));
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .in_flight
+                    .get(key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                {
+                    state.in_flight.remove(key);
+                }
+                self.cache_insert(&mut state, key.to_string(), Arc::clone(&bytes), Instant::now());
+                cleanup.completed = true;
+                Ok(bytes)
+            }
+            Err(err) => {
+                slot.finish_err(err.clone());
+                self.remove_in_flight_slot(key, &slot);
+                cleanup.completed = true;
+                Err(err)
+            }
         }
-        {
-            let mut slot_result = slot.0.lock().unwrap();
-            *slot_result = Some(result.clone());
-            slot.1.notify_all();
-        }
-        cleanup.completed = true;
-        result
     }
 
     pub fn get_or_fetch(
@@ -237,40 +531,9 @@ impl HdxPartCache {
 
     pub fn prefetch(self: &Arc<Self>, origin: String, path: String, size: u64, part: u64) {
         let key = format!("{origin}|{path}|{size}|{part}");
-        {
-            let mut state = self.state.lock().unwrap();
-            self.remove_expired(&mut state, Instant::now());
-            if state.entries.contains_key(&key) || state.in_flight.contains_key(&key) {
-                return;
-            }
-        }
-        loop {
-            let active = self.active_prefetches.load(Ordering::Acquire);
-            if active >= 4 {
-                return;
-            }
-            if self
-                .active_prefetches
-                .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                break;
-            }
-        }
-        let cache = Arc::clone(self);
-        let spawn = thread::Builder::new().spawn(move || {
-            struct PrefetchGuard<'a>(&'a AtomicUsize);
-            impl Drop for PrefetchGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            let _guard = PrefetchGuard(&cache.active_prefetches);
-            let _ = cache.get_or_fetch(&origin, &path, size, part);
+        let _ = self.start_streaming_internal(&key, true, move |sp| {
+            stream_sora_part_into(shared_sora_agent(), &origin, &path, size, part, sp)
         });
-        if spawn.is_err() {
-            self.active_prefetches.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 
     pub fn stats(&self) -> (usize, usize) {
@@ -280,40 +543,169 @@ impl HdxPartCache {
     }
 }
 
-struct InFlightGuard<'a> {
-    cache: &'a HdxPartCache,
+fn abort_streaming_slot(cache: &HdxPartCache, key: &str, slot: &Arc<StreamingPart>) {
+    {
+        let mut progress = match slot.progress.lock() {
+            Ok(progress) => progress,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !progress.done && progress.error.is_none() {
+            progress.error = Some("UPSTREAM_DOWN: Yêu cầu phần phim HDX bị gián đoạn".to_string());
+            progress.done = true;
+            slot.condvar.notify_all();
+        }
+    }
+    cache.remove_in_flight_slot(key, slot);
+}
+
+struct DetachedStreamingGuard {
+    cache: Arc<HdxPartCache>,
     key: String,
-    slot: Arc<Flight>,
+    slot: Arc<StreamingPart>,
+    is_prefetch: bool,
     completed: bool,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for DetachedStreamingGuard {
     fn drop(&mut self) {
-        if self.completed {
-            return;
+        if self.is_prefetch {
+            self.cache.active_prefetches.fetch_sub(1, Ordering::AcqRel);
         }
-        let error = "UPSTREAM_DOWN: Yêu cầu phần phim HDX bị gián đoạn".to_string();
-        let mut result = match self.slot.0.lock() {
-            Ok(result) => result,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if result.is_none() {
-            *result = Some(Err(error));
-            self.slot.1.notify_all();
-        }
-        drop(result);
-        let mut state = match self.cache.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if state
-            .in_flight
-            .get(&self.key)
-            .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
-        {
-            state.in_flight.remove(&self.key);
+        if !self.completed {
+            abort_streaming_slot(&self.cache, &self.key, &self.slot);
         }
     }
+}
+
+struct BorrowedStreamingGuard<'a> {
+    cache: &'a HdxPartCache,
+    key: String,
+    slot: Arc<StreamingPart>,
+    completed: bool,
+}
+
+impl Drop for BorrowedStreamingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            abort_streaming_slot(self.cache, &self.key, &self.slot);
+        }
+    }
+}
+
+fn stream_sora_part<F>(
+    agent: &ureq::Agent,
+    origin: &str,
+    path: &str,
+    size: u64,
+    part: u64,
+    mut on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8]),
+{
+    let url = format!("{origin}/sora/{size}/{}", sora_token(path, part, size));
+    let resp = match agent
+        .get(&url)
+        .set("Referer", "https://abyssplayer.com/")
+        .call()
+    {
+        Ok(resp) => resp,
+        Err(error)
+            if matches!(
+                error,
+                ureq::Error::Transport(_) | ureq::Error::Status(500..=599, _)
+            ) =>
+        {
+            thread::sleep(Duration::from_millis(100));
+            agent
+                .get(&url)
+                .set("Referer", "https://abyssplayer.com/")
+                .call()
+                .map_err(|e| format!("UPSTREAM_DOWN: Không tải được phần phim HDX: {e}"))?
+        }
+        Err(error) => {
+            return Err(format!(
+                "UPSTREAM_DOWN: Không tải được phần phim HDX: {error}"
+            ))
+        }
+    };
+
+    let expected_len = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let mut reader = resp.into_reader();
+    let mut chunk_buf = [0_u8; 32 * 1024];
+    let mut filled: usize = 0;
+    let mut retried_range = false;
+
+    loop {
+        let read_res = reader.read(&mut chunk_buf);
+        let mid_drop_reason = match read_res {
+            Ok(0) => {
+                if let Some(exp) = expected_len {
+                    if filled < exp {
+                        Some(format!("kết thúc sớm ở byte {filled}/{exp}"))
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            Ok(n) => {
+                filled += n;
+                on_chunk(&chunk_buf[..n]);
+                continue;
+            }
+            Err(err) => Some(err.to_string()),
+        };
+
+        if let Some(reason) = mid_drop_reason {
+            if filled > 0 && !retried_range {
+                retried_range = true;
+                thread::sleep(Duration::from_millis(100));
+                let range_header = format!("bytes={filled}-");
+                match agent
+                    .get(&url)
+                    .set("Referer", "https://abyssplayer.com/")
+                    .set("Range", &range_header)
+                    .call()
+                {
+                    Ok(range_resp) if range_resp.status() == 206 => {
+                        reader = range_resp.into_reader();
+                        continue;
+                    }
+                    Ok(range_resp) => {
+                        return Err(format!(
+                            "UPSTREAM_DOWN: Đọc phần phim HDX lỗi ({reason}); thử lại từ byte {filled} trả mã {}",
+                            range_resp.status()
+                        ));
+                    }
+                    Err(range_err) => {
+                        return Err(format!(
+                            "UPSTREAM_DOWN: Đọc phần phim HDX lỗi ({reason}); thử lại từ byte {filled} lỗi: {range_err}"
+                        ));
+                    }
+                }
+            }
+            return Err(format!("UPSTREAM_DOWN: Đọc phần phim HDX lỗi: {reason}"));
+        }
+    }
+
+    Ok(())
+}
+
+fn stream_sora_part_into(
+    agent: &ureq::Agent,
+    origin: &str,
+    path: &str,
+    size: u64,
+    part: u64,
+    target: &StreamingPart,
+) -> Result<(), String> {
+    stream_sora_part(agent, origin, path, size, part, |chunk| {
+        target.push_bytes(chunk);
+    })
 }
 
 /// Read one part of a path-addressed file from the storage host.
@@ -327,45 +719,10 @@ pub fn fetch_sora_part(
     size: u64,
     part: u64,
 ) -> Result<Vec<u8>, String> {
-    let url = format!("{origin}/sora/{size}/{}", sora_token(path, part, size));
-    let resp = loop {
-        match agent
-            .get(&url)
-            .set("Referer", "https://abyssplayer.com/")
-            .call()
-        {
-            Ok(resp) => break resp,
-            Err(error)
-                if matches!(
-                    error,
-                    ureq::Error::Transport(_) | ureq::Error::Status(500..=599, _)
-                ) =>
-            {
-                thread::sleep(Duration::from_millis(100));
-                match agent
-                    .get(&url)
-                    .set("Referer", "https://abyssplayer.com/")
-                    .call()
-                {
-                    Ok(resp) => break resp,
-                    Err(error) => {
-                        return Err(format!(
-                            "UPSTREAM_DOWN: Không tải được phần phim HDX: {error}"
-                        ))
-                    }
-                }
-            }
-            Err(error) => {
-                return Err(format!(
-                    "UPSTREAM_DOWN: Không tải được phần phim HDX: {error}"
-                ))
-            }
-        }
-    };
     let mut body = Vec::with_capacity(SORA_CHUNK as usize);
-    resp.into_reader()
-        .read_to_end(&mut body)
-        .map_err(|e| format!("UPSTREAM_DOWN: Đọc phần phim HDX lỗi: {e}"))?;
+    stream_sora_part(agent, origin, path, size, part, |chunk| {
+        body.extend_from_slice(chunk);
+    })?;
     Ok(body)
 }
 
@@ -776,16 +1133,21 @@ fn embed_candidates(link: &str) -> Result<Vec<String>, String> {
     Ok(candidates)
 }
 
-fn fetch_embed_page(link: &str) -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new()
+static EMBED_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::AgentBuilder::new()
         .user_agent(DEFAULT_UA)
         .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build();
+        .timeout_read(Duration::from_secs(10))
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(16)
+        .build()
+});
+
+fn fetch_embed_page(link: &str) -> Result<String, String> {
     let referer = format!("https://{}/", parent_host());
     let mut last = String::from("NO_SOURCE: Không mở được trang phát HDX");
     for candidate in embed_candidates(link)? {
-        match agent.get(&candidate).set("Referer", &referer).call() {
+        match EMBED_AGENT.get(&candidate).set("Referer", &referer).call() {
             Ok(response) => {
                 return response
                     .into_string()
@@ -802,33 +1164,12 @@ fn fetch_embed_page(link: &str) -> Result<String, String> {
     Err(last)
 }
 
-/// Every video file HDX offers for one episode link, ready for the browser.
-pub fn hdx_sources(input: &str) -> Result<Value, String> {
-    let page = watch_page_on(parent_host(), input)?;
-    let html = scraper::fetch_avs_html(&page.url, None)?;
-    if !html.contains(&format!("/phim/{}/", page.slug)) {
-        return Err(format!("NOT_FOUND: Phim '{}' không tồn tại", page.slug));
-    }
-    let episode_id = match &page.episode_id {
-        Some(id) => {
-            if !html.contains(&format!("data-id=\"{id}\"")) {
-                return Err(format!(
-                    "NOT_FOUND: Tập phim ID '{id}' không tồn tại trong phim '{}'",
-                    page.slug
-                ));
-            }
-            id.clone()
-        }
-        None => scraper::extract_between(&html, "\"episode_id\":\"", "\"")
-            .ok_or("NO_SOURCE: Trang phim không cho biết tập nào đang phát")?
-            .to_string(),
-    };
-
-    let servers = ajax_player(&format!("episodeId={}&backup=1", url_encode(&episode_id)))?;
+fn fetch_embed_buttons(episode_id: &str) -> Result<Vec<ServerButton>, String> {
+    let servers = ajax_player(&format!("episodeId={}&backup=1", url_encode(episode_id)))?;
     let server_html = servers
         .get("html")
         .and_then(Value::as_str)
-        .ok_or("NO_SOURCE: Tập phim không có máy chủ phát nào")?;
+        .ok_or_else(|| "NO_SOURCE: Tập phim không có máy chủ phát nào".to_string())?;
     let embeds: Vec<ServerButton> = parse_server_buttons(server_html)
         .into_iter()
         .filter(|button| button.play == "embed" && !button.href.is_empty())
@@ -836,7 +1177,39 @@ pub fn hdx_sources(input: &str) -> Result<Value, String> {
     if embeds.is_empty() {
         return Err("NO_SOURCE: Tập phim không có máy chủ dự phòng".into());
     }
+    Ok(embeds)
+}
 
+/// Every video file HDX offers for one episode link, ready for the browser.
+pub fn hdx_sources(input: &str) -> Result<Value, String> {
+    let page = watch_page_on(parent_host(), input)?;
+    let embeds = match &page.episode_id {
+        Some(id) => match fetch_embed_buttons(id) {
+            Ok(embeds) => embeds,
+            Err(ajax_err) => {
+                let html = scraper::fetch_avs_html(&page.url, None)?;
+                if !html.contains(&format!("/phim/{}/", page.slug)) {
+                    return Err(format!("NOT_FOUND: Phim '{}' không tồn tại", page.slug));
+                }
+                if !html.contains(&format!("data-id=\"{id}\"")) {
+                    return Err(format!(
+                        "NOT_FOUND: Tập phim ID '{id}' không tồn tại trong phim '{}'",
+                        page.slug
+                    ));
+                }
+                return Err(ajax_err);
+            }
+        },
+        None => {
+            let html = scraper::fetch_avs_html(&page.url, None)?;
+            if !html.contains(&format!("/phim/{}/", page.slug)) {
+                return Err(format!("NOT_FOUND: Phim '{}' không tồn tại", page.slug));
+            }
+            let episode_id = scraper::extract_between(&html, "\"episode_id\":\"", "\"")
+                .ok_or("NO_SOURCE: Trang phim không cho biết tập nào đang phát")?;
+            fetch_embed_buttons(episode_id)?
+        }
+    };
     let mut last = String::from("NO_SOURCE: Máy chủ dự phòng không trả về nguồn phát");
     for button in embeds {
         let form = format!(
@@ -1090,6 +1463,152 @@ mod tests {
             assert_eq!(&*worker.join().unwrap(), &[7, 8, 9]);
         }
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn streaming_part_delivers_early_bytes_and_propagates_pre_first_byte_errors() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter(mpsc::Sender<Vec<u8>>);
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .send(buf.to_vec())
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let cache = Arc::new(HdxPartCache::new(1024, Duration::from_secs(600)));
+        let (allow_tail_tx, allow_tail_rx) = mpsc::channel::<()>();
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<u8>>();
+
+        let handle = cache.start_with("progressive", move |sp| {
+            sp.push_bytes(&[10, 20, 30, 40]);
+            // Sleep / wait until the reader confirms it already received the early bytes.
+            allow_tail_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(15));
+            sp.push_bytes(&[50, 60, 70, 80]);
+            Ok(())
+        });
+
+        let reader = thread::spawn(move || {
+            handle.wait_first_byte()?;
+            let mut out = ChannelWriter(chunk_tx);
+            handle.write_slice(0, 8, &mut out)
+        });
+
+        // Early bytes arrive while the producer is still blocked before sending the tail.
+        let early = chunk_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader should receive head bytes before producer finishes");
+        assert_eq!(early, vec![10, 20, 30, 40]);
+        assert!(
+            chunk_rx.try_recv().is_err(),
+            "tail must not be present yet while producer is still waiting"
+        );
+
+        allow_tail_tx.send(()).unwrap();
+        let tail = chunk_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader should receive tail bytes once producer resumes");
+        assert_eq!(tail, vec![50, 60, 70, 80]);
+        reader.join().unwrap().expect("write_slice succeeds");
+
+        // Completed part is now served directly from `entries` as `PartHandle::Ready`.
+        let cached = cache.start_with("progressive", |_| panic!("must hit cache"));
+        assert!(matches!(cached, PartHandle::Ready(_)));
+        let mut full = Vec::new();
+        cached.write_slice(1, 7, &mut full).unwrap();
+        assert_eq!(full, vec![20, 30, 40, 50, 60, 70]);
+
+        // Pre-first-byte error wakes waiters cleanly and does not poison the cache key.
+        let failing = cache.start_with("broken", |_| {
+            thread::sleep(Duration::from_millis(10));
+            Err("UPSTREAM_DOWN: simulated cold timeout".into())
+        });
+        let err = failing.wait_first_byte().unwrap_err();
+        assert_eq!(err, "UPSTREAM_DOWN: simulated cold timeout");
+        let mut sink = Vec::new();
+        assert_eq!(
+            failing.write_slice(0, 4, &mut sink).unwrap_err(),
+            "UPSTREAM_DOWN: simulated cold timeout"
+        );
+        assert!(sink.is_empty());
+
+        // Wait briefly for the detached thread to remove `broken` from `in_flight`, then retry.
+        for _ in 0..20 {
+            if cache.stats().0 == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(5));
+        let recovered = cache.start_with("broken", |sp| {
+            sp.push_bytes(&[99, 100]);
+            Ok(())
+        });
+        recovered.wait_first_byte().unwrap();
+        let mut recovered_bytes = Vec::new();
+        recovered.write_slice(0, 2, &mut recovered_bytes).unwrap();
+        assert_eq!(recovered_bytes, vec![99, 100]);
+    }
+
+    #[test]
+    fn stream_sora_part_resumes_mid_body_drop_with_http_range() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let read_headers = |stream: &mut std::net::TcpStream| -> String {
+                let mut buf = Vec::new();
+                let mut byte = [0_u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+
+            // First connection drops after 4 of 8 bytes.
+            let (mut first, _) = listener.accept().unwrap();
+            let req1 = read_headers(&mut first);
+            assert!(!req1.to_ascii_lowercase().contains("range:"));
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABCD")
+                .unwrap();
+            first.flush().unwrap();
+            drop(first);
+
+            // Second connection must ask for `Range: bytes=4-` and receives the remaining 4 bytes.
+            let (mut second, _) = listener.accept().unwrap();
+            let req2 = read_headers(&mut second);
+            assert!(
+                req2.to_ascii_lowercase().contains("range: bytes=4-"),
+                "expected Range: bytes=4-, got:\n{req2}"
+            );
+            second
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nEFGH",
+                )
+                .unwrap();
+            second.flush().unwrap();
+        });
+
+        let origin = format!("http://{addr}");
+        let cache = Arc::new(HdxPartCache::new(1024, Duration::from_secs(600)));
+        let handle = cache.get_or_start(&origin, "/mp4/test/1/8/2097152", 8, 0);
+        handle.wait_first_byte().unwrap();
+        let mut received = Vec::new();
+        handle.write_slice(0, 8, &mut received).unwrap();
+        assert_eq!(received, b"ABCDEFGH");
+        server.join().unwrap();
     }
 
     const WHOLE_FILE: &str =

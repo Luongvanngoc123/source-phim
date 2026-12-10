@@ -11,7 +11,7 @@ import type {
   PlaylistLoaderConstructor,
 } from "hls.js";
 import { stripAdBreaks } from "../../lib/adfilter";
-import { API_BASE, EngineError, getStream } from "../../lib/engine";
+import { API_BASE, EngineError, getStream, invalidateStream, prefetchStream } from "../../lib/engine";
 import { defaultSourceIndex, ensureHdxWorker, hdxMediaUrl, isProxyStream } from "../../lib/hdx";
 import { isDiscordActivity } from "../../lib/discordActivity";
 import { isAnimoraApp, NativePlayerError, playNative, type StreamJson } from "../../lib/nativeApp";
@@ -58,6 +58,8 @@ export interface VideoPlayerProps {
   onEnded?: () => void;
   onNext?: () => void;
   nextLabel?: string;
+  /** Next episode's stream so near-end playback can pre-warm `/api/stream` + HDX chunks. */
+  nextStream?: { src: string; kind: "engine" | "direct" };
   /** Skip-intro segments for this episode; the player shows a jump button inside each. */
   skipSegments?: SkipSegment[];
   /** The rest is only read inside the Animora app, which plays the episode natively. */
@@ -257,6 +259,12 @@ function NativeVideoPlayer({
   const latestRef = useRef({ onNext, onNativeClosed });
   latestRef.current = { onNext, onNativeClosed };
 
+  useEffect(() => {
+    if (kind === "engine") {
+      prefetchStream(src);
+    }
+  }, [kind, src]);
+
   const start = async () => {
     if (busyRef.current) {
       return;
@@ -386,7 +394,14 @@ function NativeVideoPlayer({
       {state.phase === "error" && (
         <div className={styles.overlay} role="alert">
           <p>{state.message}</p>
-          <button type="button" className={styles.retry} onClick={() => void start()}>
+          <button
+            type="button"
+            className={styles.retry}
+            onClick={() => {
+              invalidateStream(src);
+              void start();
+            }}
+          >
             Thử lại
           </button>
         </div>
@@ -405,6 +420,7 @@ function WebVideoPlayer({
   onEnded,
   onNext,
   nextLabel,
+  nextStream,
   skipSegments,
 }: VideoPlayerProps): JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -418,6 +434,8 @@ function WebVideoPlayer({
     label: nextLabel,
   });
   nextRef.current = { callback: onNext, label: nextLabel };
+  const nextStreamRef = useRef(nextStream);
+  nextStreamRef.current = nextStream;
 
   callbackRef.current = { onProgress, onEnded };
   // Read when the stream opens. A later change must not rebuild the player mid-playback.
@@ -452,6 +470,7 @@ function WebVideoPlayer({
     let networkRecoveries = 0;
     let mediaRecoveries = 0;
     let failed = false;
+    let nextPrefetched = false;
     let lastTap: { time: number; x: number } | null = null;
     // Auto-skip is a live preference: the settings toggle flips it mid-playback.
     let autoSkip = readAutoSkip();
@@ -623,6 +642,19 @@ function WebVideoPlayer({
     };
     const onTimeUpdate = () => {
       checkSkip();
+      const video = art?.video;
+      if (
+        !nextPrefetched &&
+        video &&
+        Number.isFinite(video.duration) &&
+        video.duration > 60 &&
+        video.duration - video.currentTime <= 45
+      ) {
+        nextPrefetched = true;
+        if (nextStreamRef.current?.kind === "engine") {
+          prefetchStream(nextStreamRef.current.src);
+        }
+      }
       const now = Date.now();
       if (now - lastReportAt >= 1000) {
         lastReportAt = now;
@@ -704,6 +736,7 @@ function WebVideoPlayer({
           },
           autoplay: false,
           playsInline: true,
+          moreVideoAttr: { preload: "auto" },
           mutex: true,
           hotkey: false,
           playbackRate: true,
@@ -757,6 +790,13 @@ function WebVideoPlayer({
                 loadedHlsClass = HlsClass;
                 const config: Partial<HlsConfig> = {
                   fLoader: makeFragmentLoader(HlsClass),
+                  startFragPrefetch: true,
+                  lowLatencyMode: false,
+                  maxBufferLength: 45,
+                  maxMaxBufferLength: 120,
+                  backBufferLength: 30,
+                  fragLoadingMaxRetry: 4,
+                  manifestLoadingMaxRetry: 3,
                 };
                 if (typeof startAtRef.current === "number" && startAtRef.current > 0) {
                   config.startPosition = startAtRef.current;
@@ -822,6 +862,7 @@ function WebVideoPlayer({
           }),
         });
         const video = art.video;
+        video.preload = "auto";
         videoElement = video;
         video.addEventListener("loadedmetadata", applyResume);
         video.addEventListener("canplay", () => {
@@ -874,6 +915,7 @@ function WebVideoPlayer({
   }, [kind, poster, retryCount, src, title]);
 
   const retry = () => {
+    invalidateStream(src);
     setRetryCount((count) => count + 1);
   };
 

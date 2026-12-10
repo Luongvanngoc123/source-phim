@@ -20,8 +20,8 @@ android {
         // The Discord Social SDK supports Android 7.0+.
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.1.1"
         buildConfigField("String", "SITE_ORIGIN", "\"https://phim.lvn123.site\"")
     }
 

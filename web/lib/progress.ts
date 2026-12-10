@@ -10,6 +10,86 @@ const STORAGE_KEY = "animora_progress";
 const LIVE_STORAGE_KEY = "animora_live_progress";
 const MAX_FILMS = 100;
 const STORE_EVENT = "animora-progress-changed";
+const REMOTE_PROGRESS_TTL_MS = 60_000;
+
+const remoteProgressCache = new Map<string, { expires: number; entries: ProgressEntry[] }>();
+const remoteProgressInFlight = new Map<string, Promise<ProgressEntry[]>>();
+
+function remoteCacheKey(userId: number, filmId: string): string {
+  return `${userId}:${filmId}`;
+}
+
+function getCachedRemoteProgress(userId: number, filmId: string): ProgressEntry[] | null {
+  const cacheKey = remoteCacheKey(userId, filmId);
+  const cached = remoteProgressCache.get(cacheKey);
+  if (!cached) return null;
+  if (cached.expires <= Date.now()) {
+    remoteProgressCache.delete(cacheKey);
+    return null;
+  }
+  return cached.entries;
+}
+
+function upsertCachedRemoteProgress(userId: number, entry: ProgressEntry): void {
+  const cacheKey = remoteCacheKey(userId, entry.film.id);
+  const cached = remoteProgressCache.get(cacheKey);
+  if (!cached) return;
+  if (cached.expires <= Date.now()) {
+    remoteProgressCache.delete(cacheKey);
+    return;
+  }
+  const next = cached.entries.slice();
+  const index = next.findIndex((item) => item.episode.slug === entry.episode.slug);
+  if (index >= 0) next[index] = entry;
+  else next.push(entry);
+  remoteProgressCache.set(cacheKey, {
+    expires: Date.now() + REMOTE_PROGRESS_TTL_MS,
+    entries: next,
+  });
+}
+
+function invalidateRemoteProgress(filmId?: string): void {
+  if (filmId === undefined) {
+    remoteProgressCache.clear();
+    remoteProgressInFlight.clear();
+    return;
+  }
+  const suffix = `:${filmId}`;
+  for (const cacheKey of remoteProgressCache.keys()) {
+    if (cacheKey.endsWith(suffix)) remoteProgressCache.delete(cacheKey);
+  }
+  for (const cacheKey of remoteProgressInFlight.keys()) {
+    if (cacheKey.endsWith(suffix)) remoteProgressInFlight.delete(cacheKey);
+  }
+}
+
+function fetchRemoteProgress(userId: number, filmId: string): Promise<ProgressEntry[]> {
+  const cached = getCachedRemoteProgress(userId, filmId);
+  if (cached) return Promise.resolve(cached);
+  const cacheKey = remoteCacheKey(userId, filmId);
+  const pending = remoteProgressInFlight.get(cacheKey);
+  if (pending) return pending;
+  const started = getProgress(filmId)
+    .then((entries) => {
+      remoteProgressCache.set(cacheKey, {
+        expires: Date.now() + REMOTE_PROGRESS_TTL_MS,
+        entries,
+      });
+      return entries;
+    })
+    .finally(() => {
+      if (remoteProgressInFlight.get(cacheKey) === started) {
+        remoteProgressInFlight.delete(cacheKey);
+      }
+    });
+  remoteProgressInFlight.set(cacheKey, started);
+  return started;
+}
+
+/** Warm per-film watch progress ahead of navigating into the watch page. */
+export function prefetchFilmProgress(userId: number, filmId: string): void {
+  void fetchRemoteProgress(userId, filmId).catch(() => undefined);
+}
 
 type StoredProgress = Record<string, ProgressEntry[]>;
 
@@ -67,6 +147,7 @@ export function latestFilmProgress(entries: ProgressEntry[]): ProgressEntry[] {
 
 /** Forget everything this browser keeps about what was watched. */
 export function clearLocalProgress(): void {
+  invalidateRemoteProgress();
   if (typeof window === "undefined") return;
   window.localStorage.removeItem(STORAGE_KEY);
   window.localStorage.removeItem(LIVE_STORAGE_KEY);
@@ -127,6 +208,7 @@ function writeLive(owner: string, entry: ProgressEntry): void {
  * calls this, or opening the film again would still resume where it was left.
  */
 export function removeLocalProgress(filmId: string): void {
+  invalidateRemoteProgress(filmId);
   if (typeof window === "undefined") return;
   const store = readStore();
   if (filmId in store) {
@@ -146,6 +228,28 @@ function resumePosition(entry: ProgressEntry | undefined): number | undefined {
   if (!entry || entry.position < 1) return undefined;
   if (entry.duration > 0 && entry.duration - entry.position < 5) return undefined;
   return entry.position;
+}
+
+function pickResumePosition(
+  entries: ProgressEntry[],
+  owner: string,
+  filmId: string,
+  episodeSlug: string,
+): number | undefined {
+  const stored = entries.find((item) => item.episode.slug === episodeSlug);
+  const live = readLive();
+  const liveEntry =
+    live &&
+    live.owner === owner &&
+    live.entry.film.id === filmId &&
+    live.entry.episode.slug === episodeSlug
+      ? live.entry
+      : undefined;
+  const chosen =
+    liveEntry && (!stored || liveEntry.updated_at + 60 >= stored.updated_at)
+      ? liveEntry
+      : stored;
+  return resumePosition(chosen);
 }
 
 export function useWatchProgress(
@@ -183,31 +287,25 @@ export function useWatchProgress(
 
   useEffect(() => {
     if (key === null || !film || !episode) return undefined;
-    let active = true;
     const owner = user ? String(user.id) : "local";
-    const load = async () => {
-      let stored: ProgressEntry | undefined;
-      try {
-        const entries = user ? await getProgress(film.id) : (readStore()[film.id] ?? []);
-        stored = entries.find((item) => item.episode.slug === episode.slug);
-      } catch {
-        stored = undefined;
-      }
-      const live = readLive();
-      const liveEntry =
-        live &&
-        live.owner === owner &&
-        live.entry.film.id === film.id &&
-        live.entry.episode.slug === episode.slug
-          ? live.entry
-          : undefined;
-      const chosen =
-        liveEntry && (!stored || liveEntry.updated_at + 60 >= stored.updated_at)
-          ? liveEntry
-          : stored;
-      if (active) setLoaded({ key, startAt: resumePosition(chosen) });
-    };
-    void load();
+    if (!user) {
+      const entries = readStore()[film.id] ?? [];
+      setLoaded({ key, startAt: pickResumePosition(entries, owner, film.id, episode.slug) });
+      return undefined;
+    }
+    const cached = getCachedRemoteProgress(user.id, film.id);
+    if (cached) {
+      setLoaded({ key, startAt: pickResumePosition(cached, owner, film.id, episode.slug) });
+      return undefined;
+    }
+    let active = true;
+    void fetchRemoteProgress(user.id, film.id)
+      .catch(() => [] as ProgressEntry[])
+      .then((entries) => {
+        if (active) {
+          setLoaded({ key, startAt: pickResumePosition(entries, owner, film.id, episode.slug) });
+        }
+      });
     return () => {
       active = false;
     };
@@ -218,7 +316,9 @@ export function useWatchProgress(
     if (!pending) return;
     pendingRef.current = undefined;
     lastWriteRef.current = Date.now();
-    if (currentRef.current.user) {
+    const activeUser = currentRef.current.user;
+    if (activeUser) {
+      upsertCachedRemoteProgress(activeUser.id, pending);
       try {
         await saveProgress(
           pending.film,
@@ -227,6 +327,7 @@ export function useWatchProgress(
           pending.duration,
           keepalive,
         );
+        upsertCachedRemoteProgress(activeUser.id, pending);
       } catch {
         if (!pendingRef.current) pendingRef.current = pending;
       }
@@ -256,6 +357,9 @@ export function useWatchProgress(
         updated_at: Math.floor(Date.now() / 1000),
       };
       writeLive(current.user ? String(current.user.id) : "local", entry);
+      if (current.user) {
+        upsertCachedRemoteProgress(current.user.id, entry);
+      }
       pendingRef.current = entry;
       if (urgent) {
         if (writeTimerRef.current !== null) {
@@ -313,6 +417,9 @@ export function useWatchProgress(
       };
       const owner = current.user ? String(current.user.id) : "local";
       writeLive(owner, entry);
+      if (current.user) {
+        upsertCachedRemoteProgress(current.user.id, entry);
+      }
       if (writeTimerRef.current !== null) {
         clearTimeout(writeTimerRef.current);
         writeTimerRef.current = null;

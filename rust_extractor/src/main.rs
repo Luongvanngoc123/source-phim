@@ -31,7 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type StreamCacheMap = Arc<Mutex<HashMap<String, (Instant, DirectM3u8Result)>>>;
-type JsonCacheMap = Arc<Mutex<HashMap<String, (Instant, String)>>>;
+type JsonCacheMap = Arc<Mutex<HashMap<String, (Instant, Duration, String)>>>;
 type ImageCacheMap = Arc<Mutex<HashMap<String, (Instant, String, Vec<u8>)>>>;
 type BannerCacheMap = Arc<Mutex<BannerCache>>;
 
@@ -52,7 +52,7 @@ const JSON_CACHE_MAX_ENTRIES: usize = 512;
 /// Each stream is stored under two keys and carries the playlist twice (plain and as a data URI).
 const STREAM_CACHE_MAX_ENTRIES: usize = 128;
 const BANNER_RETRY_DELAY: Duration = Duration::from_secs(600);
-const HDX_PART_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const HDX_PART_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const HDX_PART_CACHE_TTL: Duration = Duration::from_secs(600);
 const HDX_OPEN_RANGE_WINDOW: u64 = HDX_CHUNK * 2;
 
@@ -406,6 +406,23 @@ fn make_room<V>(cache: &mut HashMap<String, (Instant, V)>, ttl: Duration, max_en
     }
 }
 
+fn make_room_json(
+    cache: &mut HashMap<String, (Instant, Duration, String)>,
+    max_entries: usize,
+) {
+    cache.retain(|_, (stored, ttl, _)| stored.elapsed() < *ttl);
+    while cache.len() >= max_entries {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (stored, _, _))| *stored)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+}
+
 fn get_or_extract(
     target: &str,
     cache: &StreamCacheMap,
@@ -453,6 +470,48 @@ fn no_playable_source_message(du_err: &str) -> String {
     }
 }
 
+/// Start the first parts of the source the player will most likely open, so its first
+/// request finds them already on the way rather than waiting on a cold storage host.
+fn warm_default_hdx_source(response: &Value, hdx_cache: &Arc<HdxPartCache>) {
+    if response.get("type").and_then(Value::as_str) != Some("mp4") {
+        return;
+    }
+    let Some(sources) = response.get("sources").and_then(Value::as_array) else {
+        return;
+    };
+    let chosen = sources
+        .iter()
+        .find(|src| {
+            src.get("codec").and_then(Value::as_str) == Some("h264")
+                && src.get("height").and_then(Value::as_u64).unwrap_or(0) <= 1080
+        })
+        .or_else(|| sources.first());
+    let Some(proxy) = chosen
+        .and_then(|src| src.get("proxy"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Some((_, query)) = proxy.split_once('?') else {
+        return;
+    };
+    let (Some(origin), Some(path), Some(size), Some(chunk)) = (
+        parse_query_param(query, "o"),
+        parse_query_param(query, "pa"),
+        parse_query_param(query, "s").and_then(|v| v.parse::<u64>().ok()),
+        parse_query_param(query, "p").and_then(|v| v.parse::<u64>().ok()),
+    ) else {
+        return;
+    };
+    if !hdx_params_ok(&origin, &path, size, chunk) {
+        return;
+    }
+    let last_part = (size - 1) / chunk;
+    for part in 0..=3.min(last_part) {
+        hdx_cache.prefetch(origin.clone(), path.clone(), size, part);
+    }
+}
+
 /// What the browser should play for one episode link.
 ///
 /// DU is the first choice: its playlist keeps the player's own ad handling and the exact
@@ -463,6 +522,7 @@ fn resolve_stream(
     target: &str,
     stream_cache: &StreamCacheMap,
     json_cache: &JsonCacheMap,
+    hdx_cache: &Arc<HdxPartCache>,
 ) -> Result<Value, String> {
     let du_err = match get_or_extract(target, stream_cache) {
         Ok(_) => {
@@ -478,22 +538,33 @@ fn resolve_stream(
         }
         Err(err) => err,
     };
-    match get_or_fetch_json(&format!("hdx:{target}"), json_cache, || hdx_sources(target)) {
-        Ok(body) => serde_json::from_str(&body)
-            .map_err(|e| format!("UNAVAILABLE: Không đọc được nguồn phát dự phòng: {e}")),
+    match get_or_fetch_json_ttl(&format!("hdx:{target}"), json_cache, STREAM_CACHE_TTL, || {
+        hdx_sources(target)
+    }) {
+        Ok(body) => {
+            let value: Value = serde_json::from_str(&body)
+                .map_err(|e| format!("UNAVAILABLE: Không đọc được nguồn phát dự phòng: {e}"))?;
+            warm_default_hdx_source(&value, hdx_cache);
+            Ok(value)
+        }
         Err(err) if err.starts_with("BAD_REQUEST:") || err.starts_with("NOT_FOUND:") => Err(err),
         Err(_) => Err(no_playable_source_message(&du_err)),
     }
 }
 
-fn get_or_fetch_json<F>(key: &str, cache: &JsonCacheMap, fetcher: F) -> Result<String, String>
+fn get_or_fetch_json_ttl<F>(
+    key: &str,
+    cache: &JsonCacheMap,
+    ttl: Duration,
+    fetcher: F,
+) -> Result<String, String>
 where
     F: FnOnce() -> Result<Value, String>,
 {
     {
         let mut guard = cache.lock().unwrap();
-        if let Some((ts, body)) = guard.get(key) {
-            if ts.elapsed() < META_CACHE_TTL {
+        if let Some((ts, entry_ttl, body)) = guard.get(key) {
+            if ts.elapsed() < (*entry_ttl).min(ttl) {
                 return Ok(body.clone());
             } else {
                 guard.remove(key);
@@ -504,10 +575,17 @@ where
     let serialized = val.to_string();
     {
         let mut guard = cache.lock().unwrap();
-        make_room(&mut guard, META_CACHE_TTL, JSON_CACHE_MAX_ENTRIES);
-        guard.insert(key.to_string(), (Instant::now(), serialized.clone()));
+        make_room_json(&mut guard, JSON_CACHE_MAX_ENTRIES);
+        guard.insert(key.to_string(), (Instant::now(), ttl, serialized.clone()));
     }
     Ok(serialized)
+}
+
+fn get_or_fetch_json<F>(key: &str, cache: &JsonCacheMap, fetcher: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    get_or_fetch_json_ttl(key, cache, META_CACHE_TTL, fetcher)
 }
 
 fn send_response_with_head(
@@ -954,7 +1032,7 @@ fn handle_hdx_proxy(
         );
         return;
     }
-    let Some((start, end)) = parse_byte_range(range_header, size, HDX_OPEN_RANGE_WINDOW) else {
+    let Some((start, raw_end)) = parse_byte_range(range_header, size, HDX_OPEN_RANGE_WINDOW) else {
         let header = format!(
             "HTTP/1.1 416 Range Not Satisfiable\r\n\
              Content-Range: bytes */{size}\r\n\
@@ -964,6 +1042,28 @@ fn handle_hdx_proxy(
         let _ = stream.flush();
         return;
     };
+    let is_open_ended = range_header.map_or(true, |h| h.trim().ends_with('-'));
+    let end = if is_open_ended {
+        let part_end = ((start / chunk + 1) * chunk - 1).min(size - 1);
+        part_end
+    } else {
+        raw_end
+            .min(start.saturating_add(HDX_OPEN_RANGE_WINDOW - 1))
+            .min(size - 1)
+    };
+
+    let last_part = (size - 1) / chunk;
+    let first_part = start / chunk;
+    let first_handle = hdx_cache.get_or_start(&origin, &path, size, first_part);
+    for next_part in (first_part + 1)..=(first_part + 4).min(last_part) {
+        hdx_cache.prefetch(origin.clone(), path.clone(), size, next_part);
+    }
+
+    if let Err(err) = first_handle.wait_first_byte() {
+        send_json_result_with_head(stream, Err(err), head_only);
+        return;
+    }
+
     let header = format!(
         "HTTP/1.1 206 Partial Content\r\n\
          Content-Type: video/mp4\r\n\
@@ -983,31 +1083,23 @@ fn handle_hdx_proxy(
         let _ = stream.flush();
         return;
     }
-    let last_part = (size - 1) / chunk;
-    let mut part = start / chunk;
+
+    let mut part = first_part;
+    let mut current_handle = Some(first_handle);
     loop {
         let part_start = part * chunk;
         if part_start > end {
             break;
         }
-        let bytes = match hdx_cache.get_or_fetch(&origin, &path, size, part) {
-            Ok(bytes) => bytes,
-            // The head is already sent, so a failure can only drop the connection.
-            Err(_) => return,
-        };
-        if part < last_part {
-            hdx_cache.prefetch(origin.clone(), path.clone(), size, part + 1);
-        }
+        let handle = current_handle
+            .take()
+            .unwrap_or_else(|| hdx_cache.get_or_start(&origin, &path, size, part));
         let from = (start.max(part_start) - part_start) as usize;
-        let to = ((end + 1).min(part_start + bytes.len() as u64) - part_start) as usize;
-        if from < to && from < bytes.len() {
-            for slice in bytes[from..to.min(bytes.len())].chunks(65_536) {
-                if stream.write_all(slice).is_err() {
-                    return;
-                }
-            }
+        let end_excl = ((end + 1).min(part_start + chunk) - part_start) as usize;
+        if handle.write_slice(from, end_excl, &mut stream).is_err() {
+            return;
         }
-        if part >= last_part {
+        if part >= last_part || part_start + chunk > end {
             break;
         }
         part += 1;
@@ -1873,7 +1965,7 @@ fn handle_client(
                 );
                 return;
             };
-            let body = resolve_stream(&target, &stream_cache, &json_cache);
+            let body = resolve_stream(&target, &stream_cache, &json_cache, &hdx_cache);
             match body {
                 Ok(value) => send_response_with_head(
                     stream,
@@ -1913,6 +2005,15 @@ fn handle_client(
                 imdb.as_deref(),
                 tmdb.as_deref(),
                 season.as_deref(),
+                |s| {
+                    let body = get_or_fetch_json(&format!("anime:{s}"), &json_cache, || {
+                        fetch_anime_detail(s)
+                    })?;
+                    let detail: Value = serde_json::from_str(&body)
+                        .map_err(|e| format!("Invalid cached anime JSON: {e}"))?;
+                    remember_banner(&banner_cache, s, &detail);
+                    Ok(detail)
+                },
             );
             send_json_result_with_head(stream, res, head_only);
         }

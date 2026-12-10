@@ -12,9 +12,11 @@ import LoadingOverlay from "@/components/loading/loader";
 import ProposalGird2 from "@/components/Movie/ProposalGird2";
 import VideoPlayer, { NATIVE_AUTOPLAY_KEY } from "@/components/Player/VideoPlayer";
 import EpisodeList from "@/sections/watch/EpisodeList";
-import { errorMessage } from "@/lib/engine";
+import { errorMessage, prefetchStream } from "@/lib/engine";
 import { findEpisode, getFilm, getRelated, streamUrl } from "@/lib/catalog";
 import { toFilmRef } from "@/lib/account";
+import { isDiscordActivity } from "@/lib/discordActivity";
+import { ensureHdxWorker } from "@/lib/hdx";
 import { useWatchProgress } from "@/lib/progress";
 import { isAnimoraApp } from "@/lib/nativeApp";
 import { paths } from "@/lib/paths";
@@ -22,6 +24,17 @@ import { useAsync } from "@/lib/useAsync";
 import { getSkipSegments, episodeNumber, type SkipSegment } from "@/lib/skip";
 
 const AUTO_NEXT_STORAGE_KEY = "animora-auto-next";
+
+function warmEpisode(episode: IEpisode): void {
+  if (episode.stream.kind === "engine") {
+    prefetchStream(streamUrl(episode));
+    if (!isAnimoraApp() && !isDiscordActivity()) {
+      void ensureHdxWorker();
+    }
+  } else if (!isAnimoraApp()) {
+    void import("hls.js");
+  }
+}
 
 const XemPhim: NextPage = () => {
   const router = useRouter();
@@ -58,29 +71,57 @@ const XemPhim: NextPage = () => {
   const previousEpisode =
     match && match.index > 0 ? match.server.episodes[match.index - 1] : undefined;
 
-  const skipState = useAsync(
-    film && movie && match
-      ? () => {
-          const ep = episodeNumber(match.episode.name);
-          if (ep === null) return Promise.resolve<SkipSegment[]>([]);
-          const adjacent = nextEpisode ?? previousEpisode;
-          return getSkipSegments({
-            source: movie.source,
-            id: movie.source === "kk" ? movie.slug.replace(/^kk_/, "") : movie.slug,
-            ep,
-            imdb: film.skip?.imdb,
-            tmdb: film.skip?.tmdb,
-            season: film.skip?.season,
-            multiEpisode: film.servers.some((server) => server.episodes.length > 1),
-            cur: match.episode.stream.url,
-            adj: adjacent?.stream.url,
-            kind: match.episode.stream.kind === "engine" ? "avs" : "hls",
-          });
+  const matchedStreamUrl = match ? streamUrl(match.episode) : undefined;
+  const matchedStreamKind = match?.episode.stream.kind;
+
+  useEffect(() => {
+    if (!matchedStreamUrl || !matchedStreamKind) return;
+    if (matchedStreamKind === "engine") {
+      prefetchStream(matchedStreamUrl);
+      if (!isAnimoraApp() && !isDiscordActivity()) {
+        void ensureHdxWorker();
+      }
+    } else if (!isAnimoraApp()) {
+      void import("hls.js");
+    }
+  }, [matchedStreamKind, matchedStreamUrl]);
+
+  const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
+
+  useEffect(() => {
+    setSkipSegments([]);
+    if (!film || !movie || !match) return undefined;
+    const ep = episodeNumber(match.episode.name);
+    if (ep === null) return undefined;
+    const adjacent = nextEpisode ?? previousEpisode;
+    const args = {
+      source: movie.source,
+      id: movie.source === "kk" ? movie.slug.replace(/^kk_/, "") : movie.slug,
+      ep,
+      imdb: film.skip?.imdb,
+      tmdb: film.skip?.tmdb,
+      season: film.skip?.season,
+      multiEpisode: film.servers.some((server) => server.episodes.length > 1),
+      cur: match.episode.stream.url,
+      adj: adjacent?.stream.url,
+      kind: (match.episode.stream.kind === "engine" ? "avs" : "hls") as "avs" | "hls",
+    };
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void getSkipSegments(args, {
+        signal: controller.signal,
+        detectDelayMs: 2500,
+      }).then((segments) => {
+        if (!controller.signal.aborted) {
+          setSkipSegments(segments);
         }
-      : null,
-    [film, movie?.slug, match?.episode.slug],
-  );
-  const skipSegments = skipState.data ?? [];
+      });
+    }, 1500);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [film, movie?.slug, match?.episode.slug]);
 
   const goToNextEpisode = useCallback(() => {
     if (slug && nextEpisode) {
@@ -204,6 +245,11 @@ const XemPhim: NextPage = () => {
             onEnded={onEnded}
             onNext={nextEpisode ? playNextEpisode : undefined}
             nextLabel={nextEpisode ? `Tập sau: ${nextEpisode.name}` : undefined}
+            nextStream={
+              nextEpisode
+                ? { src: streamUrl(nextEpisode), kind: nextEpisode.stream.kind }
+                : undefined
+            }
             skipSegments={skipSegments}
             film={toFilmRef(movie)}
             episode={{ slug: episode.slug, name: episode.name }}
@@ -345,6 +391,8 @@ const XemPhim: NextPage = () => {
                   <Link
                     href={paths.watch(movie.slug, previousEpisode.slug)}
                     scroll={false}
+                    onMouseEnter={() => warmEpisode(previousEpisode)}
+                    onTouchStart={() => warmEpisode(previousEpisode)}
                     className="flex items-center gap-2 text-white hover:text-primary"
                   >
                     <i className="fa-solid fa-angle-left" />
@@ -357,6 +405,8 @@ const XemPhim: NextPage = () => {
                   <Link
                     href={paths.watch(movie.slug, nextEpisode.slug)}
                     scroll={false}
+                    onMouseEnter={() => warmEpisode(nextEpisode)}
+                    onTouchStart={() => warmEpisode(nextEpisode)}
                     className="flex items-center gap-2 text-white hover:text-primary"
                   >
                     <span>Tập sau</span>

@@ -130,3 +130,120 @@ test("treats a non-ok response as no segments", async () => {
 
   assert.deepEqual(segments, []);
 });
+
+test("does not fetch when AbortSignal is already aborted", async () => {
+  const calls = stubFetch(() => ({
+    body: {
+      success: true,
+      segments: [{ type: "intro", start: 10, end: 80 }],
+    },
+  }));
+  const controller = new AbortController();
+  controller.abort();
+
+  const segments = await getSkipSegments(
+    { source: "avs", id: "x", ep: 1 },
+    { signal: controller.signal },
+  );
+
+  assert.deepEqual(segments, []);
+  assert.equal(calls.length, 0);
+});
+
+test("forwards AbortSignal to fetch and cancels detectDelayMs immediately on abort", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls: string[] = [];
+  const signals: Array<AbortSignal | null | undefined> = [];
+  const firstAnswered = Promise.withResolvers<void>();
+  globalThis.fetch = ((input: FetchArgs[0], init?: FetchArgs[1]) => {
+    calls.push(String(input));
+    signals.push(init?.signal);
+    return Promise.resolve({
+      ok: true,
+      json: () => {
+        queueMicrotask(() => firstAnswered.resolve());
+        return Promise.resolve({ success: true, segments: [] });
+      },
+    } as Response);
+  }) as typeof fetch;
+
+  const controller = new AbortController();
+  const pending = getSkipSegments(
+    {
+      source: "kk",
+      id: "my-drama",
+      ep: 1,
+      multiEpisode: true,
+      cur: "https://cdn/ep1.m3u8",
+      adj: "https://cdn/ep2.m3u8",
+      kind: "hls",
+    },
+    { signal: controller.signal, detectDelayMs: 2_500 },
+  );
+
+  await firstAnswered.promise;
+  assert.equal(calls.length, 1);
+  assert.equal(signals[0], controller.signal);
+
+  controller.abort();
+  const segments = await pending;
+  t.mock.timers.tick(2_500);
+
+  assert.deepEqual(segments, []);
+  assert.equal(calls.length, 1);
+});
+
+test("waits detectDelayMs before calling /api/skip/detect when not aborted", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const firstAnswered = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  globalThis.fetch = ((input: FetchArgs[0]) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("/api/skip/detect")) {
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            success: true,
+            segments: [{ type: "intro", start: 5, end: 85, source: "fingerprint" }],
+          }),
+      } as Response);
+    }
+    return Promise.resolve({
+      ok: true,
+      json: () => {
+        queueMicrotask(() => firstAnswered.resolve());
+        return Promise.resolve({ success: true, segments: [] });
+      },
+    } as Response);
+  }) as typeof fetch;
+  const controller = new AbortController();
+
+  const pending = getSkipSegments(
+    {
+      source: "avs",
+      id: "series-a1",
+      ep: 2,
+      multiEpisode: true,
+      cur: "https://avs/ep2",
+      adj: "https://avs/ep1",
+      kind: "avs",
+    },
+    { signal: controller.signal, detectDelayMs: 2_500 },
+  );
+
+  await firstAnswered.promise;
+  // The delay timer is set a few microtasks after the answer is read; let them run first.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+
+  t.mock.timers.tick(2_499);
+  assert.equal(calls.length, 1);
+
+  t.mock.timers.tick(1);
+  const segments = await pending;
+
+  assert.deepEqual(segments, [{ type: "intro", start: 5, end: 85 }]);
+  assert.equal(calls.length, 2);
+});

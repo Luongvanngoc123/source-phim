@@ -14,6 +14,8 @@ export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "";
 
 /** How long a successful JSON response is reused; the engine itself caches for five minutes. */
 const CACHE_TTL_MS = 60_000;
+/** Short-lived stream metadata TTL so prefetching warms playback without pinning dead URLs. */
+const STREAM_TTL_MS = 45_000;
 
 export type CatalogKind = "series" | "movies" | "upcoming";
 
@@ -30,6 +32,8 @@ export class EngineError extends Error {
 
 const cache = new Map<string, { expires: number; value: unknown }>();
 const inFlight = new Map<string, Promise<unknown>>();
+const streamCache = new Map<string, { expires: number; value: EngineStream }>();
+const streamInFlight = new Map<string, Promise<EngineStream>>();
 
 async function request<T>(url: string): Promise<T> {
   let response: Response;
@@ -116,11 +120,50 @@ export function streamInfoUrl(watchUrl: string): string {
 /**
  * What to play for one episode.
  *
- * The answer is not kept: which server works changes while a viewer watches, so pressing
- * "Thử lại" has to ask again.
+ * Successful answers are kept briefly (`STREAM_TTL_MS`) and deduplicated in flight so hover/page
+ * prefetches feed directly into the player; "Thử lại" invalidates or passes `{ fresh: true }`.
  */
-export function getStream(streamUrl: string): Promise<EngineStream> {
-  return request<EngineStream>(streamUrl);
+export function getStream(
+  streamUrl: string,
+  options?: { fresh?: boolean },
+): Promise<EngineStream> {
+  if (options?.fresh) {
+    streamCache.delete(streamUrl);
+  } else {
+    const cached = streamCache.get(streamUrl);
+    if (cached) {
+      if (cached.expires > Date.now()) {
+        return Promise.resolve(cached.value);
+      }
+      streamCache.delete(streamUrl);
+    }
+    const pending = streamInFlight.get(streamUrl);
+    if (pending) {
+      return pending;
+    }
+  }
+  const started = request<EngineStream>(streamUrl)
+    .then((value) => {
+      streamCache.set(streamUrl, { expires: Date.now() + STREAM_TTL_MS, value });
+      return value;
+    })
+    .finally(() => {
+      if (streamInFlight.get(streamUrl) === started) {
+        streamInFlight.delete(streamUrl);
+      }
+    });
+  streamInFlight.set(streamUrl, started);
+  return started;
+}
+
+/** Warm `/api/stream` (and server-side HDX chunk warmup) ahead of player mount. */
+export function prefetchStream(streamUrl: string): void {
+  void getStream(streamUrl).catch(() => undefined);
+}
+
+/** Drop a cached `/api/stream` response so the next `getStream` asks the engine again. */
+export function invalidateStream(streamUrl: string): void {
+  streamCache.delete(streamUrl);
 }
 
 /** Vietnamese message for a failed load, chosen by status only. */

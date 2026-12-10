@@ -3,6 +3,9 @@ import Image from "next/image";
 import Link from "next/link";
 import Play from "@/components/loading/play";
 import { paths } from "@/lib/paths";
+import { streamUrl } from "@/lib/catalog";
+import { prefetchStream } from "@/lib/engine";
+import { isAnimoraApp } from "@/lib/nativeApp";
 
 interface EpisodeListProps {
   episodes: IEpisode[];
@@ -20,6 +23,14 @@ const RANGE_SIZE = 100;
 
 function rangeLabel(start: number, end: number): string {
   return start === end ? `Tập ${start}` : `Tập ${start}–${end}`;
+}
+
+function warmEpisode(episode: IEpisode): void {
+  if (episode.stream.kind === "engine") {
+    prefetchStream(streamUrl(episode));
+  } else if (!isAnimoraApp()) {
+    void import("hls.js");
+  }
 }
 
 export default function EpisodeList({
@@ -148,6 +159,8 @@ export default function EpisodeList({
                     key={episode._id}
                     scroll={false}
                     href={paths.watch(slug, episode.slug)}
+                    onMouseEnter={active ? undefined : () => warmEpisode(episode)}
+                    onTouchStart={active ? undefined : () => warmEpisode(episode)}
                     className={`flex items-center justify-center gap-2 rounded-md px-1 py-2.5 hover:text-primary md:py-3 lg:py-4 ${active ? "bg-primary/10 text-primary" : "bg-[#1c2343] text-white"}`}
                   >
                     {active ? (
@@ -169,6 +182,8 @@ export default function EpisodeList({
                     key={episode._id}
                     scroll={false}
                     href={paths.watch(slug, episode.slug)}
+                    onMouseEnter={active ? undefined : () => warmEpisode(episode)}
+                    onTouchStart={active ? undefined : () => warmEpisode(episode)}
                     className="group block"
                   >
                     <div className="relative mb-3.5 overflow-hidden">

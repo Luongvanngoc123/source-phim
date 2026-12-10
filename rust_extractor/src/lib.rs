@@ -518,23 +518,29 @@ pub fn build_direct_cdn_m3u8(player_input: &str, inline_key: bool) -> Result<Dir
     match &result {
         Ok(_) => DU_DOWN_UNTIL.store(0, Ordering::Relaxed),
         Err(error) if error.starts_with("UPSTREAM_DOWN:") => {
-            DU_DOWN_UNTIL.store(unix_seconds().saturating_add(300), Ordering::Relaxed);
+            DU_DOWN_UNTIL.store(unix_seconds().saturating_add(1800), Ordering::Relaxed);
         }
         _ => {}
     }
     result
 }
 
+static DU_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::AgentBuilder::new()
+        .user_agent(DEFAULT_UA)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(10))
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(16)
+        .build()
+});
+
 fn extract_du(player_input: &str, inline_key: bool) -> Result<DirectM3u8Result, String> {
     let player = resolve_player_url(player_input)?;
     let player_url = player.url();
     let origin = format!("https://{}", player.host);
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(DEFAULT_UA)
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build();
-
+    let agent = &*DU_AGENT;
     // 1. Fetch Player HTML
     let html = match agent
         .get(&player_url)

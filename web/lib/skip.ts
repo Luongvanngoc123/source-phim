@@ -71,11 +71,33 @@ function parseSegments(body: SkipResponse): SkipSegment[] {
   return out;
 }
 
-async function fetchSegments(path: string): Promise<SkipSegment[]> {
-  const response = await fetch(`${API_BASE}${path}`);
+export interface SkipOptions {
+  signal?: AbortSignal;
+  detectDelayMs?: number;
+}
+
+async function fetchSegments(path: string, signal?: AbortSignal): Promise<SkipSegment[]> {
+  const response = await fetch(`${API_BASE}${path}`, signal ? { signal } : undefined);
   if (!response.ok) return [];
   const body = (await response.json()) as SkipResponse;
   return parseSegments(body);
+}
+
+function waitForDetectDelay(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (delayMs <= 0) return Promise.resolve(true);
+  // Executor form on purpose: older Android WebViews and Safari < 17.4 lack Promise.withResolvers.
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -83,7 +105,12 @@ async function fetchSegments(path: string): Promise<SkipSegment[]> {
  * title is a multi-episode series, falls back to the audio-fingerprint detector. Any failure
  * resolves to an empty list, so the player never breaks on a missing skip source.
  */
-export async function getSkipSegments(args: SkipArgs): Promise<SkipSegment[]> {
+export async function getSkipSegments(
+  args: SkipArgs,
+  options?: SkipOptions,
+): Promise<SkipSegment[]> {
+  const signal = options?.signal;
+  if (signal?.aborted) return [];
   try {
     const query = new URLSearchParams({
       source: args.source,
@@ -96,10 +123,13 @@ export async function getSkipSegments(args: SkipArgs): Promise<SkipSegment[]> {
       if (typeof args.tmdb === "number") query.set("tmdb", String(args.tmdb));
       if (typeof args.season === "number") query.set("season", String(args.season));
     }
-    const hits = await fetchSegments(`/api/skip?${query.toString()}`);
+    const hits = await fetchSegments(`/api/skip?${query.toString()}`, signal);
+    if (signal?.aborted) return [];
     if (hits.length > 0) return hits;
 
     if (args.multiEpisode && args.cur && args.adj && args.kind) {
+      const ready = await waitForDetectDelay(options?.detectDelayMs ?? 0, signal);
+      if (!ready) return [];
       const detect = new URLSearchParams({
         source: args.source,
         id: args.id,
@@ -108,7 +138,8 @@ export async function getSkipSegments(args: SkipArgs): Promise<SkipSegment[]> {
         kind: args.kind,
       });
       if (typeof args.season === "number") detect.set("season", String(args.season));
-      return await fetchSegments(`/api/skip/detect?${detect.toString()}`);
+      const detected = await fetchSegments(`/api/skip/detect?${detect.toString()}`, signal);
+      return signal?.aborted ? [] : detected;
     }
     return [];
   } catch {

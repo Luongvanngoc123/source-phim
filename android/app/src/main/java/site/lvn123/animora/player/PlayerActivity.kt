@@ -36,6 +36,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.ui.PlayerView
 import java.lang.ref.WeakReference
@@ -75,6 +76,14 @@ class PlayerActivity : ComponentActivity() {
         private const val SKIP_POLL_MS = 500L
         private const val SKIP_UNDO_MS = 5_000L
         private const val MAX_PIP_RATIO = 2.39f
+
+        // Start after ~1 s of media instead of 2.5 s, keep up to 90 s ahead for slow hosts, and
+        // keep 30 s behind so a short rewind does not refetch.
+        private const val MIN_BUFFER_MS = 30_000
+        private const val MAX_BUFFER_MS = 90_000
+        private const val BUFFER_FOR_PLAYBACK_MS = 1_200
+        private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_500
+        private const val BACK_BUFFER_MS = 30_000
 
         /** The open player; main thread only. */
         private var active: WeakReference<PlayerActivity>? = null
@@ -168,7 +177,17 @@ class PlayerActivity : ComponentActivity() {
             cookies = { CookieManager.getInstance().getCookie(BuildConfig.SITE_ORIGIN) },
             sink = { PresenceSinks.discord },
         )
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                MIN_BUFFER_MS,
+                MAX_BUFFER_MS,
+                BUFFER_FOR_PLAYBACK_MS,
+                BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+            )
+            .setBackBuffer(BACK_BUFFER_MS, /* retainBackBufferFromKeyframe= */ true)
+            .build()
         player = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
             .setSeekBackIncrementMs(SEEK_STEP_MS)
             .setSeekForwardIncrementMs(SEEK_STEP_MS)
             .setAudioAttributes(

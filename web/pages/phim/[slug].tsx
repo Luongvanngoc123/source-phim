@@ -11,10 +11,15 @@ import EmptyState from "@/components/State/EmptyState";
 import ErrorState from "@/components/State/ErrorState";
 import ProposalGird from "@/components/Movie/ProposalGird";
 import SaveButton from "@/components/Account/SaveButton";
-import { errorMessage } from "@/lib/engine";
-import { getFilm, getRelated } from "@/lib/catalog";
+import { useAuth } from "@/context/AuthContext";
+import { errorMessage, prefetchStream } from "@/lib/engine";
+import { getFilm, getRelated, streamUrl } from "@/lib/catalog";
 import { toFilmRef } from "@/lib/account";
+import { isDiscordActivity } from "@/lib/discordActivity";
+import { ensureHdxWorker } from "@/lib/hdx";
+import { isAnimoraApp } from "@/lib/nativeApp";
 import { paths } from "@/lib/paths";
+import { prefetchFilmProgress } from "@/lib/progress";
 import { useAsync } from "@/lib/useAsync";
 
 const EPISODES_PER_RANGE = 100;
@@ -23,8 +28,20 @@ function text(value: string | null | undefined): value is string {
   return Boolean(value?.trim());
 }
 
+function warmEpisode(episode: IEpisode): void {
+  if (episode.stream.kind === "engine") {
+    prefetchStream(streamUrl(episode));
+    if (!isAnimoraApp() && !isDiscordActivity()) {
+      void ensureHdxWorker();
+    }
+  } else if (!isAnimoraApp()) {
+    void import("hls.js");
+  }
+}
+
 function FilmPage() {
   const router = useRouter();
+  const { user } = useAuth();
   const slug =
     router.isReady && typeof router.query.slug === "string" ? router.query.slug : undefined;
   const filmState = useAsync(slug ? () => getFilm(slug) : null, [slug]);
@@ -37,6 +54,20 @@ function FilmPage() {
     setActiveServer(0);
     setActiveRange(0);
   }, [film?.movie.slug]);
+  const firstEpisode = film?.servers[0]?.episodes[0];
+  const firstEpisodeKind = firstEpisode?.stream.kind;
+
+  useEffect(() => {
+    if (firstEpisodeKind === "engine" && !isAnimoraApp() && !isDiscordActivity()) {
+      void ensureHdxWorker();
+    }
+  }, [firstEpisodeKind]);
+
+  useEffect(() => {
+    if (user && film?.movie.slug) {
+      prefetchFilmProgress(user.id, film.movie.slug);
+    }
+  }, [user, film?.movie.slug]);
 
   const server = film?.servers[activeServer];
   const episodeRanges = useMemo(() => {
@@ -68,7 +99,6 @@ function FilmPage() {
   const movie = film.movie;
   const poster = movie.poster_url;
   const backdrop = movie.backdrops[0] || movie.thumb_url || poster;
-  const firstEpisode = film.servers[0]?.episodes[0];
   const visibleEpisodes = episodeRanges[activeRange] ?? [];
   const description = movie.content.slice(0, 160);
 
@@ -188,6 +218,8 @@ function FilmPage() {
                   <Link
                     scroll={false}
                     href={paths.watch(slug, firstEpisode.slug)}
+                    onMouseEnter={() => warmEpisode(firstEpisode)}
+                    onTouchStart={() => warmEpisode(firstEpisode)}
                     className="px-20 py-3 lg:px-8 lg:py-3.5 text-nowrap w-auto flex items-center space-x-3 justify-center text-black font-medium rounded-full bg-[linear-gradient(39deg,rgb(var(--primary)),rgb(211,255,221))] hover:opacity-90 transition-opacity"
                   >
                     <i className="fa-solid fa-play text-sm lg:text-base" />
@@ -279,6 +311,8 @@ function FilmPage() {
                       <Link
                         key={episode._id}
                         href={paths.watch(movie.slug, episode.slug)}
+                        onMouseEnter={() => warmEpisode(episode)}
+                        onTouchStart={() => warmEpisode(episode)}
                         className="flex hover:text-primary items-center justify-center py-2.5 md:py-3 lg:py-4 px-1 gap-2 rounded-md bg-[#1c2343]"
                       >
                         <i className="fa-solid fa-play text-xs" />

@@ -11,7 +11,6 @@
 //! empty) `segments` list; a title that no source knows about is never an error.
 //! The HTTP contract is frozen and shared with the web and Android players.
 
-use avs_direct_m3u8::scraper::fetch_anime_detail;
 use rusty_chromaprint::{match_fingerprints, Configuration, Fingerprinter, Segment as FpSegment};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -37,10 +36,10 @@ const FP_TTL: Duration = Duration::from_secs(604_800); // 7d, fingerprint tier
 const MAL_TTL: Duration = Duration::from_secs(604_800); // 7d, slug→MAL id
 const CACHE_MAX_ENTRIES: usize = 1024;
 
-/// Fingerprint fetch/decode budget. Audio of ~180 s is plenty to catch an intro,
-/// and the byte caps protect the VPS from a pathological playlist.
-const FP_TARGET_SECS: f64 = 180.0;
-const FP_MAX_AUDIO_BYTES: usize = 24 * 1024 * 1024; // per episode
+/// Fingerprint fetch/decode budget. Audio of ~135 s covers the latest possible
+/// intro end (`15 s + 120 s`), and the byte caps protect the VPS from large variants.
+const FP_TARGET_SECS: f64 = 135.0;
+const FP_MAX_AUDIO_BYTES: usize = 12 * 1024 * 1024; // per episode
 const FP_MAX_SEGMENT_BYTES: usize = 6 * 1024 * 1024; // per HLS segment
 const FP_MAX_SAMPLES: usize = 180 * 48_000 * 2; // safety cap on decoded i16
 
@@ -216,6 +215,7 @@ pub fn handle_skip(
     imdb: Option<&str>,
     tmdb: Option<&str>,
     season: Option<&str>,
+    fetch_detail: impl FnOnce(&str) -> Result<Value, String>,
 ) -> Result<String, String> {
     let source = source.trim();
     if source != "avs" && source != "kk" {
@@ -238,7 +238,7 @@ pub fn handle_skip(
     }
 
     let segs = if source == "avs" {
-        fetch_avs_segments(id, ep_num, dur)
+        fetch_avs_segments(id, ep_num, dur, fetch_detail)
     } else {
         fetch_kk_segments(id, ep_num, season_num, imdb, tmdb)
     };
@@ -250,14 +250,16 @@ pub fn handle_skip(
 }
 
 /// AVS: AVS detail → MAL id (AniList) → AniSkip skip‑times.
-fn fetch_avs_segments(slug: &str, ep: i64, dur: Option<&str>) -> Vec<Segment> {
+fn fetch_avs_segments(
+    slug: &str,
+    ep: i64,
+    dur: Option<&str>,
+    fetch_detail: impl FnOnce(&str) -> Result<Value, String>,
+) -> Vec<Segment> {
     if ep < 1 {
         return Vec::new(); // AniSkip is per numbered episode
     }
-    let Some(detail) = fetch_anime_detail(slug).ok() else {
-        return Vec::new();
-    };
-    let Some(mal) = resolve_mal_id(slug, &detail) else {
+    let Some(mal) = resolve_mal_id(slug, fetch_detail) else {
         return Vec::new();
     };
     let dur_secs = dur.and_then(|d| d.trim().parse::<f64>().ok()).unwrap_or(0.0);
@@ -417,10 +419,14 @@ fn parse_theintrodb(body: &str) -> Vec<Segment> {
 
 /// Map an AVS film to its MyAnimeList id via AniList, with a long‑lived cache
 /// (empty string marks a proven miss so we don't re‑query forever).
-fn resolve_mal_id(slug: &str, detail: &Value) -> Option<i64> {
+fn resolve_mal_id(
+    slug: &str,
+    fetch_detail: impl FnOnce(&str) -> Result<Value, String>,
+) -> Option<i64> {
     if let Some(cached) = MAL_CACHE.get(slug) {
         return cached.parse::<i64>().ok();
     }
+    let detail = fetch_detail(slug).ok()?;
 
     let title = detail["title"].as_str().unwrap_or("").trim();
     let sub_title = detail["sub_title"].as_str().unwrap_or("");
@@ -687,16 +693,19 @@ pub fn handle_detect(
 
 /// Fingerprint two HLS episodes and return the shared head as an intro.
 fn detect_hls(cur: &str, adj: &str) -> Vec<Segment> {
-    let Some((s1, r1, c1)) = fetch_and_decode_hls(cur) else {
-        return Vec::new();
-    };
-    let Some((s2, r2, c2)) = fetch_and_decode_hls(adj) else {
+    let (first, second) = std::thread::scope(|s| {
+        let cur_job = s.spawn(|| fetch_and_decode_hls(cur));
+        let adj_res = fetch_and_decode_hls(adj);
+        let cur_res = cur_job.join().ok().flatten();
+        (cur_res, adj_res)
+    });
+    let (Some((s1, r1, c1)), Some((s2, r2, c2))) = (first, second) else {
         return Vec::new();
     };
     detect_intro(&s1, r1, c1, &s2, r2, c2)
 }
 
-/// Fetch (bounded) and decode the first ~180 s of an HLS stream to interleaved i16.
+/// Fetch (bounded) and decode the first ~135 s of an HLS stream to interleaved i16.
 fn fetch_and_decode_hls(m3u8_url: &str) -> Option<(Vec<i16>, u32, u32)> {
     let playlist = get_text(m3u8_url)?;
     let (media_url, media_playlist) = resolve_media_playlist(m3u8_url, playlist)?;
@@ -726,20 +735,72 @@ fn fetch_and_decode_hls(m3u8_url: &str) -> Option<(Vec<i16>, u32, u32)> {
 
 /// Resolve a master playlist to a media playlist; a media playlist is returned
 /// as‑is. Returns `(media_playlist_url, media_playlist_text)`.
+fn parse_stream_inf_bandwidth(attrs: &str) -> Option<u64> {
+    let mut in_quotes = false;
+    let mut start = 0;
+    let bytes = attrs.as_bytes();
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+        } else if i == bytes.len() || (bytes[i] == b',' && !in_quotes) {
+            let part = attrs[start..i].trim();
+            if let Some(val) = part.strip_prefix("BANDWIDTH=") {
+                let val = val.trim().trim_matches('"');
+                if let Ok(bw) = val.parse::<u64>() {
+                    return Some(bw);
+                }
+            }
+            start = i + 1;
+        }
+    }
+    None
+}
+
+fn select_lowest_bandwidth_variant(base_url: &str, playlist: &str) -> Option<String> {
+    let mut first_variant: Option<String> = None;
+    let mut best_bw_variant: Option<(u64, String)> = None;
+    let mut pending_stream_inf = false;
+    let mut pending_bw: Option<u64> = None;
+
+    for raw_line in playlist.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending_stream_inf = true;
+            pending_bw = parse_stream_inf_bandwidth(attrs);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let resolved = join_url(base_url, line);
+        if first_variant.is_none() {
+            first_variant = Some(resolved.clone());
+        }
+        if pending_stream_inf {
+            if let Some(bw) = pending_bw {
+                if best_bw_variant
+                    .as_ref()
+                    .map_or(true, |(best_bw, _)| bw < *best_bw)
+                {
+                    best_bw_variant = Some((bw, resolved));
+                }
+            }
+            pending_stream_inf = false;
+            pending_bw = None;
+        }
+    }
+
+    best_bw_variant.map(|(_, uri)| uri).or(first_variant)
+}
+
 fn resolve_media_playlist(url: &str, playlist: String) -> Option<(String, String)> {
     if !playlist.contains("#EXT-X-STREAM-INF") {
         return Some((url.to_string(), playlist));
     }
-    let mut variant = None;
-    for line in playlist.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        variant = Some(join_url(url, line));
-        break;
-    }
-    let variant = variant?;
+    let variant = select_lowest_bandwidth_variant(url, &playlist)?;
     let text = get_text(&variant)?;
     Some((variant, text))
 }
@@ -1243,6 +1304,39 @@ mod tests {
             intro.end - intro.start >= FP_MIN_DURATION_SECS,
             "intro long enough, got {}",
             intro.end - intro.start
+        );
+    }
+
+    #[test]
+    fn master_playlist_selects_lowest_bandwidth_variant() {
+        let base = "https://cdn.example.com/hls/film-01/master.m3u8";
+        let master = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-STREAM-INF:CODECS=\"avc1.640028,mp4a.40.2\",AVERAGE-BANDWIDTH=400000,BANDWIDTH=4500000,RESOLUTION=1920x1080
+1080p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2100000,RESOLUTION=1280x720
+/hls/film-01/720p/index.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=640x360,BANDWIDTH=680000
+360p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480
+480p/index.m3u8
+";
+        assert_eq!(
+            select_lowest_bandwidth_variant(base, master).as_deref(),
+            Some("https://cdn.example.com/hls/film-01/360p/index.m3u8")
+        );
+
+        let no_bw_master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:RESOLUTION=1920x1080
+first/index.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=640x360
+second/index.m3u8
+";
+        assert_eq!(
+            select_lowest_bandwidth_variant(base, no_bw_master).as_deref(),
+            Some("https://cdn.example.com/hls/film-01/first/index.m3u8")
         );
     }
 }

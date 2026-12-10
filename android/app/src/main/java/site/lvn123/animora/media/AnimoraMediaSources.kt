@@ -74,7 +74,8 @@ class AnimoraMediaSources(context: Context, userAgent: String) {
         private const val STORAGE_REFERER = "https://abyssplayer.com/"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 20_000
-        private const val PART_THREADS = 3
+        /** The current part plus [SoraPartStore.PREFETCH_AHEAD] ahead, each on its own connection. */
+        private const val PART_THREADS = 1 + SoraPartStore.PREFETCH_AHEAD
 
         fun partThreadFactory(): ThreadFactory {
             val count = AtomicInteger()

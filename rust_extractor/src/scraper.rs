@@ -1,8 +1,8 @@
 use crate::{parent_host, DEFAULT_UA};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static AVS_COOKIE: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -49,18 +49,27 @@ fn update_cookies_from_headers(set_cookies: &[&str]) {
 
 /// Fetch any page or AJAX endpoint of the upstream site, automatically handling the
 /// initial HTTP 403 cookie challenge (`Set-Cookie` + retry).
-pub fn fetch_avs_html(url: &str, post_form: Option<&str>) -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new().user_agent(DEFAULT_UA).build();
+static AVS_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::AgentBuilder::new()
+        .user_agent(DEFAULT_UA)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(15))
+        .timeout_write(Duration::from_secs(10))
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(16)
+        .build()
+});
 
+pub fn fetch_avs_html(url: &str, post_form: Option<&str>) -> Result<String, String> {
     for _attempt in 0..2 {
         let current_cookie = cookie_store().lock().unwrap().clone();
         let mut req = if post_form.is_some() {
-            agent
+            AVS_AGENT
                 .post(url)
                 .set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
                 .set("X-Requested-With", "XMLHttpRequest")
         } else {
-            agent.get(url)
+            AVS_AGENT.get(url)
         };
         req = req.set("Referer", &site_url(""));
         if !current_cookie.is_empty() {
