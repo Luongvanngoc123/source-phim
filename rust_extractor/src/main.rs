@@ -432,17 +432,38 @@ fn get_or_extract(
     Ok((false, res))
 }
 
+/// A clear, friendly message when neither DU nor the backup server can play a title.
+///
+/// Raw extractor errors ("Liên kết HDX trỏ tới một dịch vụ lạ"…) are confusing to a viewer, so
+/// once every server has been tried they are collapsed into one message. When DU is the one
+/// that is down, the message says so and invites a retry rather than implying the title is gone.
+fn no_playable_source_message(du_err: &str) -> String {
+    let primary_down = du_down_for() > 0
+        || du_err.starts_with("UNAVAILABLE:")
+        || du_err.starts_with("UPSTREAM_DOWN:");
+    if primary_down {
+        "UNAVAILABLE: Tập phim này tạm thời chưa phát được: máy chủ chính đang bận hoặc bảo trì \
+         và chưa có máy chủ dự phòng khả dụng. Bạn thử lại sau ít phút, hoặc chọn tập/phim khác nhé."
+            .to_string()
+    } else {
+        "NO_SOURCE: Tập phim này hiện chưa có nguồn phát khả dụng. Bạn thử lại sau, \
+         hoặc chọn tập/phim khác nhé."
+            .to_string()
+    }
+}
+
 /// What the browser should play for one episode link.
 ///
 /// DU is the first choice: its playlist keeps the player's own ad handling and the exact
 /// resume. When DU cannot be reached the episode's second server is asked instead, and its
-/// answer is kept for as long as any other page, because its links expire slowly.
+/// answer is kept for as long as any other page, because its links expire slowly. When no server
+/// can play the title, one clear message is returned instead of the raw backup error.
 fn resolve_stream(
     target: &str,
     stream_cache: &StreamCacheMap,
     json_cache: &JsonCacheMap,
 ) -> Result<Value, String> {
-    match get_or_extract(target, stream_cache) {
+    let du_err = match get_or_extract(target, stream_cache) {
         Ok(_) => {
             return Ok(json!({
                 "success": true,
@@ -454,11 +475,14 @@ fn resolve_stream(
         Err(err) if err.starts_with("BAD_REQUEST:") || err.starts_with("NOT_FOUND:") => {
             return Err(err)
         }
-        Err(_) => {}
+        Err(err) => err,
+    };
+    match get_or_fetch_json(&format!("hdx:{target}"), json_cache, || hdx_sources(target)) {
+        Ok(body) => serde_json::from_str(&body)
+            .map_err(|e| format!("UNAVAILABLE: Không đọc được nguồn phát dự phòng: {e}")),
+        Err(err) if err.starts_with("BAD_REQUEST:") || err.starts_with("NOT_FOUND:") => Err(err),
+        Err(_) => Err(no_playable_source_message(&du_err)),
     }
-    let body = get_or_fetch_json(&format!("hdx:{target}"), json_cache, || hdx_sources(target))?;
-    serde_json::from_str(&body)
-        .map_err(|e| format!("UNAVAILABLE: Không đọc được nguồn phát dự phòng: {e}"))
 }
 
 fn get_or_fetch_json<F>(key: &str, cache: &JsonCacheMap, fetcher: F) -> Result<String, String>
