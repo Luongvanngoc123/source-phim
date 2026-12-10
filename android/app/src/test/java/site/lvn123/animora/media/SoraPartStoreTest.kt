@@ -103,6 +103,24 @@ class SoraPartStoreTest {
     }
 
     @Test
+    fun aPartKeepsResumingWhileEachConnectionAddsBytes() {
+        val data = bytes(3)
+        val calls = Collections.synchronizedList(ArrayList<Long>())
+        val opener = PartOpener { _, position, _ ->
+            calls += position
+            when (calls.size) {
+                1 -> ScriptedReader(listOf(data.copyOfRange(0, 2), null))
+                2 -> ScriptedReader(listOf(data.copyOfRange(2, 5), null))
+                else -> ScriptedReader(listOf(data.copyOfRange(5, 8)))
+            }
+        }
+        val store = SoraPartStore(source, opener, executor)
+
+        assertArrayEquals(data, store.get(3))
+        assertEquals(listOf(0L, 2L, 5L), calls.toList())
+    }
+
+    @Test
     fun aPartThatNeverStartsFailsTheReadAfterOneRetry() {
         val attempts = Collections.synchronizedList(ArrayList<Long>())
         val opener = PartOpener { _, position, _ ->

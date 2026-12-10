@@ -77,7 +77,9 @@ static SORA_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::AgentBuilder::new()
         .user_agent(DEFAULT_UA)
         .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(20))
+        // A cold part arrives steadily after a ~3 s first byte; ten silent seconds is a stall,
+        // which the part fetch answers by resuming from the byte it reached.
+        .timeout_read(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(15))
         .max_idle_connections(128)
         .max_idle_connections_per_host(32)
@@ -88,7 +90,9 @@ pub fn shared_sora_agent() -> &'static ureq::Agent {
     &SORA_AGENT
 }
 
-const MAX_CONCURRENT_PREFETCHES: usize = 12;
+const MAX_CONCURRENT_PREFETCHES: usize = 8;
+/// How many times one part is resumed after its connection stalls or drops.
+const MAX_PART_RESUMES: u32 = 4;
 
 struct PartProgress {
     buf: Vec<u8>,
@@ -636,7 +640,9 @@ where
     let mut reader = resp.into_reader();
     let mut chunk_buf = [0_u8; 32 * 1024];
     let mut filled: usize = 0;
-    let mut retried_range = false;
+    let mut resumes = 0_u32;
+    // Bytes held when the last resume started; a resume that adds none ends the part.
+    let mut filled_at_resume: Option<usize> = None;
 
     loop {
         let read_res = reader.read(&mut chunk_buf);
@@ -660,35 +666,43 @@ where
             Err(err) => Some(err.to_string()),
         };
 
-        if let Some(reason) = mid_drop_reason {
-            if filled > 0 && !retried_range {
-                retried_range = true;
-                thread::sleep(Duration::from_millis(100));
-                let range_header = format!("bytes={filled}-");
-                match agent
-                    .get(&url)
-                    .set("Referer", "https://abyssplayer.com/")
-                    .set("Range", &range_header)
-                    .call()
-                {
-                    Ok(range_resp) if range_resp.status() == 206 => {
-                        reader = range_resp.into_reader();
-                        continue;
-                    }
-                    Ok(range_resp) => {
-                        return Err(format!(
-                            "UPSTREAM_DOWN: Đọc phần phim HDX lỗi ({reason}); thử lại từ byte {filled} trả mã {}",
-                            range_resp.status()
-                        ));
-                    }
-                    Err(range_err) => {
-                        return Err(format!(
-                            "UPSTREAM_DOWN: Đọc phần phim HDX lỗi ({reason}); thử lại từ byte {filled} lỗi: {range_err}"
-                        ));
-                    }
+        let Some(reason) = mid_drop_reason else {
+            continue;
+        };
+        let progressed = filled_at_resume.is_none_or(|at| filled > at);
+        if filled == 0 || resumes >= MAX_PART_RESUMES || !progressed {
+            return Err(format!("UPSTREAM_DOWN: Đọc phần phim HDX lỗi: {reason}"));
+        }
+        // Ask again for the rest, as many times as the budget allows while bytes keep coming.
+        let range_header = format!("bytes={filled}-");
+        filled_at_resume = Some(filled);
+        let mut last_error = reason;
+        loop {
+            resumes += 1;
+            thread::sleep(Duration::from_millis(100));
+            match agent
+                .get(&url)
+                .set("Referer", "https://abyssplayer.com/")
+                .set("Range", &range_header)
+                .call()
+            {
+                Ok(range_resp) if range_resp.status() == 206 => {
+                    reader = range_resp.into_reader();
+                    break;
+                }
+                Ok(range_resp) => {
+                    return Err(format!(
+                        "UPSTREAM_DOWN: Đọc phần phim HDX lỗi ({last_error}); thử lại từ byte {filled} trả mã {}",
+                        range_resp.status()
+                    ));
+                }
+                Err(range_err) if resumes < MAX_PART_RESUMES => last_error = range_err.to_string(),
+                Err(range_err) => {
+                    return Err(format!(
+                        "UPSTREAM_DOWN: Đọc phần phim HDX lỗi ({last_error}); thử lại từ byte {filled} lỗi: {range_err}"
+                    ));
                 }
             }
-            return Err(format!("UPSTREAM_DOWN: Đọc phần phim HDX lỗi: {reason}"));
         }
     }
 
@@ -1558,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_sora_part_resumes_mid_body_drop_with_http_range() {
+    fn stream_sora_part_keeps_resuming_mid_body_drops_with_http_range() {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1586,7 +1600,7 @@ mod tests {
             first.flush().unwrap();
             drop(first);
 
-            // Second connection must ask for `Range: bytes=4-` and receives the remaining 4 bytes.
+            // Second connection must ask for `Range: bytes=4-`; it drops again after 2 bytes.
             let (mut second, _) = listener.accept().unwrap();
             let req2 = read_headers(&mut second);
             assert!(
@@ -1595,10 +1609,25 @@ mod tests {
             );
             second
                 .write_all(
-                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nEFGH",
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nEF",
                 )
                 .unwrap();
             second.flush().unwrap();
+            drop(second);
+
+            // Third connection resumes from byte 6 and finishes the part.
+            let (mut third, _) = listener.accept().unwrap();
+            let req3 = read_headers(&mut third);
+            assert!(
+                req3.to_ascii_lowercase().contains("range: bytes=6-"),
+                "expected Range: bytes=6-, got:\n{req3}"
+            );
+            third
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-7/8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nGH",
+                )
+                .unwrap();
+            third.flush().unwrap();
         });
 
         let origin = format!("http://{addr}");

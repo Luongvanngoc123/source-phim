@@ -191,14 +191,18 @@ class SoraPartStore(
 
     private fun download(part: Long, slot: PartSlot) {
         val url = "${source.origin}/sora/${source.size}/${HdxCrypto.soraToken(source.path, part, source.size)}"
-        var retried = false
+        var retries = 0
         while (true) {
+            val from = slot.filledNow()
             try {
-                readFrom(part, url, slot.filledNow(), slot)
+                readFrom(part, url, from, slot)
                 return
             } catch (error: IOException) {
-                if (retried || !isRetriable(error)) throw error
-                retried = true
+                // A part that never started gets one more try; one that is arriving is resumed
+                // from where it stopped for as long as each attempt adds bytes.
+                val progressed = slot.filledNow() > from
+                if (!isRetriable(error) || retries >= MAX_RETRIES || !(progressed || retries == 0)) throw error
+                retries++
                 try {
                     Thread.sleep(RETRY_DELAY_MS)
                 } catch (interrupted: InterruptedException) {
@@ -245,6 +249,7 @@ class SoraPartStore(
 
         /** Parts fetched ahead of the one being read; with it, one per part thread. */
         const val PREFETCH_AHEAD = 4
+        private const val MAX_RETRIES = 4
         private const val RETRY_DELAY_MS = 100L
         private const val READ_SIZE = 32 * 1024
     }
