@@ -19,6 +19,7 @@ import { useWatchProgress } from "@/lib/progress";
 import { isAnimoraApp } from "@/lib/nativeApp";
 import { paths } from "@/lib/paths";
 import { useAsync } from "@/lib/useAsync";
+import { getSkipSegments, episodeNumber, type SkipSegment } from "@/lib/skip";
 
 const AUTO_NEXT_STORAGE_KEY = "animora-auto-next";
 
@@ -56,6 +57,30 @@ const XemPhim: NextPage = () => {
       : undefined;
   const previousEpisode =
     match && match.index > 0 ? match.server.episodes[match.index - 1] : undefined;
+
+  const skipState = useAsync(
+    film && movie && match
+      ? () => {
+          const ep = episodeNumber(match.episode.name);
+          if (ep === null) return Promise.resolve<SkipSegment[]>([]);
+          const adjacent = nextEpisode ?? previousEpisode;
+          return getSkipSegments({
+            source: movie.source,
+            id: movie.source === "kk" ? movie.slug.replace(/^kk_/, "") : movie.slug,
+            ep,
+            imdb: film.skip?.imdb,
+            tmdb: film.skip?.tmdb,
+            season: film.skip?.season,
+            multiEpisode: film.servers.some((server) => server.episodes.length > 1),
+            cur: match.episode.stream.url,
+            adj: adjacent?.stream.url,
+            kind: match.episode.stream.kind === "engine" ? "avs" : "hls",
+          });
+        }
+      : null,
+    [film, movie?.slug, match?.episode.slug],
+  );
+  const skipSegments = skipState.data ?? [];
 
   const goToNextEpisode = useCallback(() => {
     if (slug && nextEpisode) {
@@ -179,6 +204,7 @@ const XemPhim: NextPage = () => {
             onEnded={onEnded}
             onNext={nextEpisode ? playNextEpisode : undefined}
             nextLabel={nextEpisode ? `Tập sau: ${nextEpisode.name}` : undefined}
+            skipSegments={skipSegments}
             film={toFilmRef(movie)}
             episode={{ slug: episode.slug, name: episode.name }}
             autoNext={autoNext}

@@ -13,8 +13,10 @@ getrandom = "0.2"
 hmac = "0.12"
 md-5 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
+rusty-chromaprint = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+symphonia = { version = "0.6", default-features = false, features = ["isomp4", "aac"] }
 sha2 = "0.10"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
 

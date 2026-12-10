@@ -39,7 +39,8 @@ interface KkMovie {
   director?: string[];
   category?: KkCategory[];
   country?: KkCategory[];
-  tmdb?: { vote_average?: number; vote_count?: number };
+  tmdb?: { id?: string; type?: string; season?: number; vote_average?: number; vote_count?: number };
+  imdb?: { id?: string };
 }
 
 interface KkEpisode {
@@ -325,6 +326,11 @@ export async function getDetail(slug: string): Promise<IFilm> {
     schedule: "",
     servers,
     parts: [],
+    skip: {
+      imdb: movie.imdb?.id || undefined,
+      tmdb: movie.tmdb?.id ? Number(movie.tmdb.id) : undefined,
+      season: typeof movie.tmdb?.season === "number" ? movie.tmdb.season : undefined,
+    },
   };
 }
 

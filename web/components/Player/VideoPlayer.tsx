@@ -15,6 +15,12 @@ import { API_BASE, EngineError, getStream } from "../../lib/engine";
 import { defaultSourceIndex, ensureHdxWorker, hdxMediaUrl, isProxyStream } from "../../lib/hdx";
 import { isDiscordActivity } from "../../lib/discordActivity";
 import { isAnimoraApp, NativePlayerError, playNative, type StreamJson } from "../../lib/nativeApp";
+import {
+  SKIP_AUTO_KEY,
+  SKIP_LABEL,
+  SKIP_UNDO_LABEL,
+  type SkipSegment,
+} from "../../lib/skip";
 import type { FilmRef } from "../../lib/account";
 import { attachSeekPreview } from "./seekPreview";
 import styles from "./VideoPlayer.module.css";
@@ -52,12 +58,31 @@ export interface VideoPlayerProps {
   onEnded?: () => void;
   onNext?: () => void;
   nextLabel?: string;
+  /** Skip-intro segments for this episode; the player shows a jump button inside each. */
+  skipSegments?: SkipSegment[];
   /** The rest is only read inside the Animora app, which plays the episode natively. */
   film?: FilmRef;
   episode?: { slug: string; name: string };
   autoNext?: boolean;
   next?: { slug: string; name: string };
   onNativeClosed?: (position: number, duration: number) => void;
+}
+
+/** The viewer's auto-skip preference; default OFF when storage is unreadable. */
+function readAutoSkip(): boolean {
+  try {
+    return window.localStorage.getItem(SKIP_AUTO_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+/** The segment the position sits inside, or null. */
+function segmentAt(time: number, segments: SkipSegment[]): SkipSegment | null {
+  for (const segment of segments) {
+    if (time >= segment.start && time < segment.end) return segment;
+  }
+  return null;
 }
 
 function escapeHtml(value: string): string {
@@ -221,6 +246,7 @@ function NativeVideoPlayer({
   episode,
   autoNext,
   next,
+  skipSegments,
   onNativeClosed,
 }: VideoPlayerProps & {
   film: FilmRef;
@@ -284,6 +310,8 @@ function NativeVideoPlayer({
           autoNext: autoNext ?? false,
           next: next ?? null,
           stream,
+          skipSegments: skipSegments ?? [],
+          autoSkip: readAutoSkip(),
         },
         () => setState({ phase: "open" }),
       );
@@ -377,6 +405,7 @@ function WebVideoPlayer({
   onEnded,
   onNext,
   nextLabel,
+  skipSegments,
 }: VideoPlayerProps): JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -394,6 +423,13 @@ function WebVideoPlayer({
   // Read when the stream opens. A later change must not rebuild the player mid-playback.
   const startAtRef = useRef(startAt);
   startAtRef.current = startAt;
+  // Skip segments are read live inside the player effect, so they live in a ref the effect
+  // reads on each tick rather than a dependency that would rebuild the player.
+  const segmentsRef = useRef<SkipSegment[]>(skipSegments ?? []);
+  segmentsRef.current = skipSegments ?? [];
+  const [activeSegment, setActiveSegment] = useState<SkipSegment | null>(null);
+  const [undo, setUndo] = useState<{ to: number } | null>(null);
+  const seekRef = useRef<((time: number) => void) | null>(null);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -417,6 +453,43 @@ function WebVideoPlayer({
     let mediaRecoveries = 0;
     let failed = false;
     let lastTap: { time: number; x: number } | null = null;
+    // Auto-skip is a live preference: the settings toggle flips it mid-playback.
+    let autoSkip = readAutoSkip();
+    const autoSkipped = new Set<string>();
+    let undoTimer = 0;
+    const segKey = (segment: SkipSegment) => `${segment.type}:${segment.start}:${segment.end}`;
+    const seek = (time: number) => {
+      const video = art?.video;
+      if (video && Number.isFinite(video.duration)) {
+        video.currentTime = Math.max(0, Math.min(time, video.duration));
+      }
+    };
+    seekRef.current = seek;
+    const checkSkip = () => {
+      const video = art?.video;
+      if (!video || !Number.isFinite(video.currentTime)) {
+        return;
+      }
+      const segment = segmentAt(video.currentTime, segmentsRef.current);
+      setActiveSegment(segment);
+      if (!segment || !autoSkip) {
+        return;
+      }
+      const key = segKey(segment);
+      if (autoSkipped.has(key)) {
+        return;
+      }
+      autoSkipped.add(key);
+      const returnTo = segment.start;
+      seek(segment.end + 0.1);
+      setActiveSegment(null);
+      setUndo({ to: returnTo });
+      window.clearTimeout(undoTimer);
+      undoTimer = window.setTimeout(() => {
+        undoTimer = 0;
+        setUndo(null);
+      }, 5000);
+    };
 
     // The player's own notice sits inside its element, so it stays visible in fullscreen.
     const showNotice = (message: string) => {
@@ -542,12 +615,14 @@ function WebVideoPlayer({
     const onSeeked = () => {
       reportEnabled = true;
       reportProgress();
+      checkSkip();
     };
     const onEnded = () => {
       reportProgress(true);
       callbackRef.current.onEnded?.();
     };
     const onTimeUpdate = () => {
+      checkSkip();
       const now = Date.now();
       if (now - lastReportAt >= 1000) {
         lastReportAt = now;
@@ -636,6 +711,24 @@ function WebVideoPlayer({
           fullscreen: true,
           fullscreenWeb: true,
           setting: true,
+          settings: [
+            {
+              name: "skip-auto",
+              html: `${SKIP_LABEL} tự động`,
+              tooltip: autoSkip ? "Bật" : "Tắt",
+              switch: autoSkip,
+              onSwitch(item) {
+                const nextValue = !item.switch;
+                autoSkip = nextValue;
+                try {
+                  window.localStorage.setItem(SKIP_AUTO_KEY, nextValue ? "true" : "false");
+                } catch {
+                  // Storage can be disabled; the toggle then lasts only this session.
+                }
+                return nextValue;
+              },
+            },
+          ],
           lang: "vi",
           i18n: { vi },
           controls: createControls(
@@ -773,6 +866,10 @@ function WebVideoPlayer({
       destroyHls();
       art?.destroy(false);
       art = null;
+      window.clearTimeout(undoTimer);
+      seekRef.current = null;
+      setActiveSegment(null);
+      setUndo(null);
     };
   }, [kind, poster, retryCount, src, title]);
 
@@ -789,6 +886,32 @@ function WebVideoPlayer({
           <span className={styles.spinner} aria-hidden="true" />
           <span>Đang chuẩn bị tập phim...</span>
         </div>
+      )}
+      {activeSegment && (
+        <button
+          type="button"
+          className={styles.skipButton}
+          onClick={() => {
+            seekRef.current?.(activeSegment.end + 0.1);
+            setActiveSegment(null);
+          }}
+        >
+          <i className="fa-solid fa-forward" aria-hidden="true" />
+          <span>{SKIP_LABEL}</span>
+        </button>
+      )}
+      {undo && (
+        <button
+          type="button"
+          className={styles.skipButton}
+          onClick={() => {
+            seekRef.current?.(undo.to);
+            setUndo(null);
+          }}
+        >
+          <i className="fa-solid fa-rotate-left" aria-hidden="true" />
+          <span>{SKIP_UNDO_LABEL}</span>
+        </button>
       )}
       {state === "error" && (
         <div className={styles.overlay} role="alert">

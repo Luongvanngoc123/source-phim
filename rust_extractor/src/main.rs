@@ -1,5 +1,6 @@
 mod accounts;
 mod http;
+mod skip;
 mod store;
 
 use accounts::AccountState;
@@ -1895,6 +1896,35 @@ fn handle_client(
         }
         "/api/hdx/file" => {
             handle_hdx_file(stream, query, request.header("range"), head_only);
+        }
+        "/api/skip" | "/skip" => {
+            let source = parse_query_param(query, "source").unwrap_or_default();
+            let id = parse_query_param(query, "id").unwrap_or_default();
+            let ep = parse_query_param(query, "ep").unwrap_or_default();
+            let dur = parse_query_param(query, "dur");
+            let imdb = parse_query_param(query, "imdb");
+            let tmdb = parse_query_param(query, "tmdb");
+            let season = parse_query_param(query, "season");
+            let res = skip::handle_skip(
+                &source,
+                &id,
+                &ep,
+                dur.as_deref(),
+                imdb.as_deref(),
+                tmdb.as_deref(),
+                season.as_deref(),
+            );
+            send_json_result_with_head(stream, res, head_only);
+        }
+        "/api/skip/detect" | "/skip/detect" => {
+            let source = parse_query_param(query, "source").unwrap_or_default();
+            let id = parse_query_param(query, "id").unwrap_or_default();
+            let season = parse_query_param(query, "season");
+            let cur = parse_query_param(query, "cur").unwrap_or_default();
+            let adj = parse_query_param(query, "adj").unwrap_or_default();
+            let kind = parse_query_param(query, "kind").unwrap_or_default();
+            let res = skip::handle_detect(&source, &id, season.as_deref(), &cur, &adj, &kind);
+            send_json_result_with_head(stream, res, head_only);
         }
         "/api/extract" | "/extract" => {
             let target = parse_query_param(query, "url")

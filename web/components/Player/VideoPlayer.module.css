@@ -269,6 +269,31 @@
   padding: 8px 18px;
 }
 
+/* A floating control over the video, clear of the bottom bar, matching the player's chrome. */
+.skipButton {
+  position: absolute;
+  right: 16px;
+  bottom: 64px;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 68%);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+
+.skipButton:hover {
+  background: rgb(var(--primary));
+  color: #161616;
+}
+
 @keyframes player-spin {
   to {
     transform: rotate(360deg);

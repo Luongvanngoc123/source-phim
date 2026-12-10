@@ -1,5 +1,6 @@
 import type { FilmRef } from "@/lib/account";
 import type { HdxSource } from "@/types/engine";
+import type { SkipSegment } from "@/lib/skip";
 
 /**
  * Client for the Animora Android app. The app shows this site in a WebView and injects
@@ -26,6 +27,10 @@ export interface PlayRequest {
   autoNext: boolean;
   next: EpisodeRef | null;
   stream: StreamJson;
+  /** Skip-intro segments for this episode; empty when none are known. */
+  skipSegments: SkipSegment[];
+  /** Whether the native player seeks past segments on its own (from `animora-skip-auto`). */
+  autoSkip: boolean;
 }
 
 export interface PlayerClosed {

@@ -13,4 +13,6 @@ interface IFilm {
   schedule: string;
   servers: IServer[];
   parts: { label: string; title: string; slug: string; active: boolean }[];
+  /** KKPhim identity for the skip-intro engine lookup; absent for anime. */
+  skip?: { imdb?: string; tmdb?: number; season?: number };
 }

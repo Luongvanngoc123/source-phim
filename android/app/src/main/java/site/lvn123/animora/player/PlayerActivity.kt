@@ -44,6 +44,7 @@ import site.lvn123.animora.BuildConfig
 import site.lvn123.animora.R
 import site.lvn123.animora.bridge.BridgeProtocol
 import site.lvn123.animora.bridge.PlayRequest
+import site.lvn123.animora.bridge.SkipSegment
 import site.lvn123.animora.media.AnimoraMediaSources
 import site.lvn123.animora.media.HdxSource
 import site.lvn123.animora.media.StreamSpec
@@ -71,6 +72,8 @@ class PlayerActivity : ComponentActivity() {
         private const val SEEK_REPORT_DELAY_MS = 800L
         private const val SEEK_STEP_MS = 10_000L
         private const val NOTICE_MS = 3_000L
+        private const val SKIP_POLL_MS = 500L
+        private const val SKIP_UNDO_MS = 5_000L
         private const val MAX_PIP_RATIO = 2.39f
 
         /** The open player; main thread only. */
@@ -94,6 +97,7 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var errorPanel: View
     private lateinit var errorMessage: TextView
     private lateinit var errorChangeQuality: Button
+    private lateinit var skipButton: Button
 
     private val handler = Handler(Looper.getMainLooper())
     private val failedCodecs = HashSet<String>()
@@ -102,6 +106,8 @@ class PlayerActivity : ComponentActivity() {
     private var controllerVisible = false
     private var inPip = false
     private var errorShown = false
+    private val autoSkipped = HashSet<SkipSegment>()
+    private var undoFromMs = -1L
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -111,6 +117,16 @@ class PlayerActivity : ComponentActivity() {
     }
     private val delayedReport = Runnable { reportNow() }
     private val hideNotice = Runnable { noticeView.visibility = View.GONE }
+    private val hideSkip = Runnable {
+        undoFromMs = -1L
+        skipButton.visibility = View.GONE
+    }
+    private val skipTicker = object : Runnable {
+        override fun run() {
+            updateSkip()
+            handler.postDelayed(this, SKIP_POLL_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -179,6 +195,7 @@ class PlayerActivity : ComponentActivity() {
             showNotice(getString(R.string.player_resume, TimeFormat.clock(startAt)))
         }
         setResult(RESULT_OK, resultIntent(ended = false, next = false))
+        if (request.skipSegments.isNotEmpty()) handler.post(skipTicker)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = closePlayer(ended = false, next = false)
@@ -195,6 +212,7 @@ class PlayerActivity : ComponentActivity() {
         errorPanel = findViewById(R.id.error_panel)
         errorMessage = findViewById(R.id.error_message)
         errorChangeQuality = findViewById(R.id.error_change_quality)
+        skipButton = findViewById(R.id.skip_intro)
 
         findViewById<TextView>(R.id.title).text = request.title
         findViewById<View>(R.id.back).setOnClickListener { closePlayer(ended = false, next = false) }
@@ -405,7 +423,55 @@ class PlayerActivity : ComponentActivity() {
     private fun updateOverlay() {
         errorPanel.visibility = if (errorShown && !inPip) View.VISIBLE else View.GONE
         topBar.visibility = if (!inPip && (controllerVisible || errorShown)) View.VISIBLE else View.GONE
-        if (inPip) noticeView.visibility = View.GONE
+        if (inPip) {
+            noticeView.visibility = View.GONE
+            skipButton.visibility = View.GONE
+        }
+    }
+
+    // Skip intro / recap / outro
+
+    private fun updateSkip() {
+        if (closed || !::player.isInitialized) return
+        val positionSec = player.currentPosition / 1000.0
+        val segment = SkipSegments.segmentAt(positionSec, request.skipSegments)
+        if (segment == null) {
+            // Keep a pending undo affordance visible until its own timer clears it.
+            if (undoFromMs < 0) skipButton.visibility = View.GONE
+            return
+        }
+        if (request.autoSkip && segment !in autoSkipped) {
+            autoSkipped += segment
+            val from = player.currentPosition
+            player.seekTo((segment.end * 1000).toLong())
+            showUndo(from)
+            return
+        }
+        showSkipButton(segment)
+    }
+
+    private fun showSkipButton(segment: SkipSegment) {
+        handler.removeCallbacks(hideSkip)
+        undoFromMs = -1L
+        skipButton.text = getString(R.string.player_skip_intro)
+        skipButton.setOnClickListener {
+            player.seekTo((segment.end * 1000).toLong())
+            skipButton.visibility = View.GONE
+        }
+        skipButton.visibility = if (inPip) View.GONE else View.VISIBLE
+    }
+
+    private fun showUndo(fromMs: Long) {
+        undoFromMs = fromMs
+        skipButton.text = getString(R.string.player_skip_undo)
+        skipButton.setOnClickListener {
+            if (undoFromMs >= 0) player.seekTo(undoFromMs)
+            handler.removeCallbacks(hideSkip)
+            hideSkip.run()
+        }
+        skipButton.visibility = if (inPip) View.GONE else View.VISIBLE
+        handler.removeCallbacks(hideSkip)
+        handler.postDelayed(hideSkip, SKIP_UNDO_MS)
     }
 
     // Reporting

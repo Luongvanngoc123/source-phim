@@ -34,6 +34,9 @@ data class FilmRef(
     }
 }
 
+/** A skip-intro/recap/outro segment on the playback timeline, in seconds. */
+data class SkipSegment(val type: String, val start: Double, val end: Double)
+
 data class PlayRequest(
     val requestId: String,
     val film: FilmRef,
@@ -44,6 +47,8 @@ data class PlayRequest(
     val autoNext: Boolean,
     val next: EpisodeRef?,
     val stream: StreamSpec,
+    val skipSegments: List<SkipSegment>,
+    val autoSkip: Boolean,
 )
 
 sealed interface BridgeMessage {
@@ -73,6 +78,7 @@ object BridgeProtocol {
     private const val MAX_GENRES = 10
     private const val MAX_FILM_URL_BYTES = 500
     private const val MAX_POSTER_CHARS = 512
+    private const val MAX_SKIP_SEGMENTS = 16
 
     fun userAgentSuffix(versionName: String): String = " AnimoraApp/$versionName"
 
@@ -113,7 +119,24 @@ object BridgeProtocol {
         val next = request.opt("next").let { if (it == null || it == JSONObject.NULL) null else parseEpisode(it) }
         val streamJson = request.opt("stream") as? JSONObject ?: throw IllegalArgumentException("stream")
         val stream = StreamSpecs.parse(streamJson, siteOrigin)
-        return PlayRequest(requestId, film, episode, title, poster, startAt, autoNext, next, stream)
+        val skipSegments = parseSkipSegments(request.opt("skipSegments"))
+        val autoSkip = request.opt("autoSkip") == true
+        return PlayRequest(requestId, film, episode, title, poster, startAt, autoNext, next, stream, skipSegments, autoSkip)
+    }
+
+    private val SKIP_TYPES = setOf("intro", "recap", "outro")
+
+    private fun parseSkipSegments(value: Any?): List<SkipSegment> {
+        val array = value as? JSONArray ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            val segment = array.opt(index) as? JSONObject ?: return@mapNotNull null
+            val type = (segment.opt("type") as? String)?.takeIf { it in SKIP_TYPES } ?: return@mapNotNull null
+            val start = (segment.opt("start") as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 }
+                ?: return@mapNotNull null
+            val end = (segment.opt("end") as? Number)?.toDouble()?.takeIf { it.isFinite() && it > start }
+                ?: return@mapNotNull null
+            SkipSegment(type, start, end)
+        }.take(MAX_SKIP_SEGMENTS)
     }
 
     fun hello(versionName: String, features: List<String> = FEATURES): String =
