@@ -15,7 +15,12 @@ import { stripAdBreaks } from "../../lib/adfilter";
 import { API_BASE, EngineError, getStream, invalidateStream, prefetchStream } from "../../lib/engine";
 import { defaultSourceIndex, ensureHdxWorker, hdxMediaUrl, isProxyStream } from "../../lib/hdx";
 import { isDiscordActivity } from "../../lib/discordActivity";
-import { isAnimoraApp, NativePlayerError, playNative, type StreamJson } from "../../lib/nativeApp";
+import {
+  nativePlayerActive,
+  NativePlayerError,
+  playNative,
+  type StreamJson,
+} from "../../lib/nativeApp";
 import {
   SKIP_AUTO_KEY,
   SKIP_AUTO_LABEL,
@@ -50,7 +55,7 @@ const LOADING_ICON = '<span class="avs-player-spinner"></span>';
 export const NATIVE_AUTOPLAY_KEY = "animora-native-autoplay";
 
 export interface VideoPlayerProps {
-  /** For anime the engine's /api/stream URL, for KKPhim the playlist itself. */
+  /** The engine's /api/stream URL for anime and Motchill, for KKPhim the playlist itself. */
   src: string;
   kind: "engine" | "direct";
   title: string;
@@ -229,8 +234,9 @@ function createTitleLayer(title: string): ArtLayer {
 
 export default function VideoPlayer(props: VideoPlayerProps): JSX.Element {
   // The watch page only renders once the router is ready, i.e. never on the server, so this
-  // choice cannot differ between server markup and hydration.
-  if (props.film && props.episode && isAnimoraApp()) {
+  // choice cannot differ between server markup and hydration. An app too old for the film's
+  // source plays it in this page instead.
+  if (props.film && props.episode && nativePlayerActive(props.film.source)) {
     return <NativeVideoPlayer {...props} film={props.film} episode={props.episode} />;
   }
   return <WebVideoPlayer {...props} />;
@@ -296,7 +302,7 @@ function NativeVideoPlayer({
           stream = {
             kind: "hls",
             url: new URL(engineStream.url, window.location.origin).href,
-            adFilter: false,
+            adFilter: engineStream.adFilter === true,
           };
         } else {
           if (engineStream.sources.length === 0) {
@@ -707,6 +713,8 @@ function WebVideoPlayer({
         let mediaType: "m3u8" | "mp4" = "m3u8";
         let quality: ArtOption["quality"];
         let previewUrl = src;
+        // KKPhim playlists carry ad breaks; the engine flags its own playlists that do.
+        let adFilter = kind === "direct";
         if (kind === "engine") {
           let stream;
           try {
@@ -723,6 +731,7 @@ function WebVideoPlayer({
           if (stream.type === "hls") {
             mediaUrl = `${API_BASE}${stream.url}`;
             previewUrl = mediaUrl;
+            adFilter = stream.adFilter === true;
           } else {
             if (stream.sources.length === 0) {
               setFatalError("no-source");
@@ -834,7 +843,7 @@ function WebVideoPlayer({
                 if (typeof startAtRef.current === "number" && startAtRef.current > 0) {
                   config.startPosition = startAtRef.current;
                 }
-                if (kind === "direct") {
+                if (adFilter) {
                   config.pLoader = makeAdPlaylistLoader(HlsClass, (seconds) => {
                     showNotice(`Đã bỏ qua ${formatTime(seconds)} quảng cáo`);
                   });
@@ -890,7 +899,7 @@ function WebVideoPlayer({
           hlsConfig: (HlsClass) => ({
             fLoader: makeFragmentLoader(HlsClass),
             // The same breaks have to be cut, or the preview's clock runs ahead of the film's.
-            ...(kind === "direct"
+            ...(adFilter
               ? { pLoader: makeAdPlaylistLoader(HlsClass, () => undefined) }
               : {}),
           }),

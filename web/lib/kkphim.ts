@@ -127,7 +127,7 @@ function stripHtml(value: string | undefined): string {
     .trim();
 }
 
-function languageCodes(value: string | undefined): number[] {
+export function languageCodes(value: string | undefined): number[] {
   const text = (value ?? "").toLocaleLowerCase();
   const result: number[] = [];
   if (text.includes("vietsub") || text.includes("phụ đề") || text.includes("phu de"))

@@ -1793,7 +1793,7 @@ fn validate_film(value: &Value) -> Result<String, &'static str> {
         .filter(|value| valid_film_id(value))
         .ok_or("film")?;
     let source = object.get("source").and_then(Value::as_str).ok_or("film")?;
-    if source != "avs" && source != "kk" {
+    if !matches!(source, "avs" | "kk" | "mc") {
         return Err("film");
     }
     if !bounded_string(object.get("title"), 300, false)

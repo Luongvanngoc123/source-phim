@@ -177,7 +177,14 @@ export type HdxSource = HdxWholeFile | HdxProxy;
 
 /** What /api/stream says to play for one episode. */
 export type EngineStream =
-  | { success: true; type: "hls"; server: string; url: string }
+  | {
+      success: true;
+      type: "hls";
+      server: string;
+      url: string;
+      /** The playlist carries ad breaks the client cuts (`stripAdBreaks`), as for KKPhim. */
+      adFilter?: boolean;
+    }
   | { success: true; type: "mp4"; server: string; sources: HdxSource[] };
 
 /** A related part of the same franchise (season 1, season 2, movie, special). */

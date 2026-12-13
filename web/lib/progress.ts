@@ -3,7 +3,7 @@ import { clearPresence, getProgress, saveProgress, updatePresence } from "@/lib/
 import type { FilmRef, ProgressEntry } from "@/lib/account";
 import { useAuth } from "@/context/AuthContext";
 import { setDiscordPresence } from "@/lib/discordActivity";
-import { isAnimoraApp } from "@/lib/nativeApp";
+import { isAnimoraApp, nativePlaysSource } from "@/lib/nativeApp";
 
 const STORAGE_KEY = "animora_progress";
 /** The one episode being watched right now, written every second for an exact resume. */
@@ -252,6 +252,14 @@ function pickResumePosition(
   return resumePosition(chosen);
 }
 
+/**
+ * Whether the app's own player plays `film` and so reports its presence. False on the web,
+ * and inside an app too old for the film's source, where this page's player runs instead.
+ */
+function nativeReports(film: FilmRef | undefined): boolean {
+  return isAnimoraApp() && (!film || nativePlaysSource(film.source));
+}
+
 export function useWatchProgress(
   film: FilmRef | undefined,
   episode: { slug: string; name: string } | undefined,
@@ -453,8 +461,8 @@ export function useWatchProgress(
         writeTimerRef.current = null;
       }
       void flush(true);
-      // Inside the app the page never sets presence; the app's player owns it.
-      if (currentRef.current.user && !isAnimoraApp()) {
+      // When the app's player owns presence the page never sets it.
+      if (currentRef.current.user && !nativeReports(currentRef.current.film)) {
         void clearPresence(true).catch(() => undefined);
         setDiscordPresence(null);
       }
@@ -475,7 +483,7 @@ export function useWatchProgress(
         writeTimerRef.current = null;
       }
       void flush(true);
-      if (currentRef.current.user && !isAnimoraApp()) {
+      if (currentRef.current.user && !nativeReports(currentRef.current.film)) {
         void clearPresence(true).catch(() => undefined);
         setDiscordPresence(null);
       }

@@ -94,6 +94,14 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, setIsOpen, seasons, categorie
             </Link>
           </li>
           <li>
+            <Link
+              href={paths.mcHome}
+              className="text-white hover:text-primary font-semibold text-[13px]"
+            >
+              Motchill
+            </Link>
+          </li>
+          <li>
             <button
               type="button"
               onClick={() => toggleMenu("anime")}

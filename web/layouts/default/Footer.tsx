@@ -44,6 +44,12 @@ const Footer: React.FC = () => {
               TV Shows
             </Link>
             <Link
+              href={paths.mcHome}
+              className="text-sm text-white transition-colors hover:text-primary"
+            >
+              Motchill
+            </Link>
+            <Link
               href={paths.animeSeries}
               className="text-sm text-white transition-colors hover:text-primary"
             >

@@ -32,6 +32,7 @@ export default function TimKiem() {
           <h1 className="text-2xl font-semibold text-white">Tìm kiếm: {query}</h1>
           <div className="mt-10 space-y-14">
             <SearchGroup source="kk" query={query} pageKey="kkPage" title="Phim" />
+            <SearchGroup source="mc" query={query} pageKey="mcPage" title="Phim Motchill" />
             <SearchGroup source="avs" query={query} pageKey="animePage" title="Anime" />
           </div>
         </div>
@@ -48,7 +49,7 @@ function SearchGroup({
 }: {
   source: FilmSource;
   query: string;
-  pageKey: "kkPage" | "animePage";
+  pageKey: "kkPage" | "mcPage" | "animePage";
   title: string;
 }) {
   const router = useRouter();

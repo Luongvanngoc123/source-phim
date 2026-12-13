@@ -7,6 +7,10 @@ export const paths = {
   kkTvShows: "/tv-shows",
   category: (slug: string) => `/the-loai/${encodeURIComponent(slug)}`,
   country: (slug: string) => `/quoc-gia/${encodeURIComponent(slug)}`,
+  mcHome: "/motchill",
+  mcList: (list: string) => `/motchill/danh-sach/${encodeURIComponent(list)}`,
+  mcCategory: (slug: string) => `/motchill/the-loai/${encodeURIComponent(slug)}`,
+  mcCountry: (slug: string) => `/motchill/quoc-gia/${encodeURIComponent(slug)}`,
   animeSeries: "/anime-bo",
   animeMovies: "/anime-le",
   upcoming: "/sap-chieu",
@@ -17,7 +21,9 @@ export const paths = {
   genre: (source: FilmSource, slug: string) =>
     source === "kk"
       ? `/the-loai/${encodeURIComponent(slug)}`
-      : `/chu-de/${encodeURIComponent(slug)}`,
+      : source === "mc"
+        ? `/motchill/the-loai/${encodeURIComponent(slug)}`
+        : `/chu-de/${encodeURIComponent(slug)}`,
   search: (query: string) => `/tim-kiem?q=${encodeURIComponent(query)}`,
   film: (id: string) => `/phim/${encodeURIComponent(id)}`,
   watch: (id: string, tapSlug: string) =>

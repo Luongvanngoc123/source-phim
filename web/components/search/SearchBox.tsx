@@ -169,7 +169,11 @@ export default function SearchBox({
                       </span>
                     </span>
                     <span className="shrink-0 rounded bg-primary/20 px-1.5 py-0.5 text-[10px] text-primary">
-                      {movie.source === "kk" ? "Phim" : "Anime"}
+                      {movie.source === "kk"
+                        ? "Phim"
+                        : movie.source === "mc"
+                          ? "Motchill"
+                          : "Anime"}
                     </span>
                   </button>
                 </li>

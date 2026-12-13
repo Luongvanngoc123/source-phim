@@ -101,6 +101,13 @@ const LAZY_SHELVES: ShelfConfig[] = [
     spec: { source: "avs", list: "movies" },
   },
   {
+    key: "mc-latest",
+    title: "Motchill Mới Cập Nhật",
+    href: paths.mcHome,
+    layout: "shelf",
+    spec: { source: "mc", list: "phim" },
+  },
+  {
     key: "kk-tv-shows",
     title: "TV Shows",
     href: paths.kkTvShows,
@@ -113,6 +120,13 @@ const LAZY_SHELVES: ShelfConfig[] = [
     href: paths.topic("hanh-dong"),
     layout: "key-art",
     spec: { source: "avs", genre: "hanh-dong" },
+  },
+  {
+    key: "mc-series",
+    title: "Motchill Phim Bộ",
+    href: paths.mcList("phim-bo"),
+    layout: "slider",
+    spec: { source: "mc", list: "phim-bo" },
   },
 ];
 

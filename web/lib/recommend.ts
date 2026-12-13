@@ -32,7 +32,9 @@ const dailyGenres = [
 ];
 
 function toSpec(source: FilmRef["source"], genre: string): CatalogSpec {
-  return source === "kk" ? { source, category: genre } : { source, genre };
+  if (source === "kk") return { source, category: genre };
+  if (source === "mc") return { source, category: genre };
+  return { source, genre };
 }
 
 /**

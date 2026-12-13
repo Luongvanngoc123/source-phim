@@ -68,6 +68,39 @@ export function isAnimoraApp(): boolean {
   );
 }
 
+/** The app version from the `AnimoraApp/<version>` user-agent suffix, e.g. [1, 2, 3]. */
+export function animoraAppVersion(userAgent: string): number[] | null {
+  const match = /AnimoraApp\/(\d+(?:\.\d+)*)/.exec(userAgent);
+  return match ? match[1].split(".").map(Number) : null;
+}
+
+function versionAtLeast(version: number[], minimum: number[]): boolean {
+  for (let index = 0; index < minimum.length; index += 1) {
+    const part = version[index] ?? 0;
+    if (part !== minimum[index]) return part > minimum[index];
+  }
+  return true;
+}
+
+/** Motchill films reach the app's player from this version on; older apps refuse them. */
+const MOTCHILL_MIN_VERSION = [1, 2, 3];
+
+/** Whether the app's player accepts a film from `source`. Only meaningful inside the app. */
+export function nativePlaysSource(source: FilmRef["source"]): boolean {
+  if (source !== "mc") return true;
+  if (typeof navigator === "undefined") return false;
+  const version = animoraAppVersion(navigator.userAgent);
+  return version !== null && versionAtLeast(version, MOTCHILL_MIN_VERSION);
+}
+
+/**
+ * Whether a film from `source` plays in the app's player, which then reports progress and
+ * presence itself. False on the web and for films an older app cannot play.
+ */
+export function nativePlayerActive(source: FilmRef["source"]): boolean {
+  return isAnimoraApp() && nativePlaysSource(source);
+}
+
 type Message = Record<string, unknown>;
 
 const helloWaiters = new Set<(features: string[]) => void>();

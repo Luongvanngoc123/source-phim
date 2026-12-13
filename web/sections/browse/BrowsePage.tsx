@@ -9,6 +9,7 @@ import Loader from "@/components/loading/list";
 import MovieGrid from "@/components/Movie/MovieGird";
 import { errorMessage, getGenres } from "@/lib/engine";
 import { getCatalogPage, getDirectories } from "@/lib/catalog";
+import { getMcDirectories } from "@/lib/motchill";
 import type { CatalogSpec } from "@/lib/catalog";
 import { useAsync } from "@/lib/useAsync";
 import { paths } from "@/lib/paths";
@@ -45,11 +46,44 @@ export default function BrowsePage({ title, seoTitle, spec, directory }: BrowseP
   const [filter, setFilter] = useState(false);
   const currentPage = pageFromQuery(router.query.page);
   const kk = spec?.source === "kk";
+  const mc = spec?.source === "mc";
   const directoryState = useAsync(kk ? getDirectories : null, [kk]);
-  const animeDirectoryState = useAsync(kk || directory ? null : getGenres, [kk, directory]);
+  const mcDirectoryState = useAsync(mc ? getMcDirectories : null, [mc]);
+  const animeDirectoryState = useAsync(kk || mc || directory ? null : getGenres, [
+    kk,
+    mc,
+    directory,
+  ]);
   const genres = directory?.genres ?? animeDirectoryState.data?.genres ?? [];
   const seasons = directory?.seasons ?? animeDirectoryState.data?.seasons ?? [];
   const kkDirectories = directoryState.data;
+  const mcDirectories = mcDirectoryState.data;
+  const mcLinkRows = [
+    {
+      label: "Danh sách",
+      links: [
+        { label: "Mới cập nhật", href: paths.mcHome },
+        ...(mcDirectories?.lists ?? []).map((item) => ({
+          label: item.name,
+          href: paths.mcList(item.slug),
+        })),
+      ],
+    },
+    {
+      label: "Thể loại",
+      links: (mcDirectories?.categories ?? []).map((item) => ({
+        label: item.name,
+        href: paths.mcCategory(item.slug),
+      })),
+    },
+    {
+      label: "Quốc gia",
+      links: (mcDirectories?.countries ?? []).map((item) => ({
+        label: item.name,
+        href: paths.mcCountry(item.slug),
+      })),
+    },
+  ];
   const activeSpec = useMemo((): CatalogSpec | null => {
     if (!spec || !isKkList(spec)) {
       return spec;
@@ -249,6 +283,30 @@ export default function BrowsePage({ title, seoTitle, spec, directory }: BrowseP
                       Đóng
                     </button>
                   </div>
+                </>
+              ) : mc ? (
+                <>
+                  {mcDirectoryState.loading && <Loader />}
+                  {mcDirectoryState.error && (
+                    <ErrorState
+                      message={errorMessage(mcDirectoryState.error)}
+                      onRetry={mcDirectoryState.reload}
+                    />
+                  )}
+                  {mcDirectories &&
+                    mcLinkRows.map((row) => (
+                      <FilterRow key={row.label} label={row.label}>
+                        {row.links.map((link) => (
+                          <Link
+                            key={link.href}
+                            href={link.href}
+                            className={`${optionClass} ${currentPath === link.href ? selectedClass : ""}`}
+                          >
+                            {link.label}
+                          </Link>
+                        ))}
+                      </FilterRow>
+                    ))}
                 </>
               ) : (
                 <>

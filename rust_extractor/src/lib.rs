@@ -14,6 +14,7 @@ use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod abyss;
+pub mod motchill;
 pub mod scraper;
 
 static DU_DOWN_UNTIL: AtomicU64 = AtomicU64::new(0);

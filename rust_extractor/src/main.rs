@@ -7,6 +7,7 @@ mod store;
 use accounts::AccountState;
 
 use avs_direct_m3u8::{
+    motchill,
     abyss::{
         hdx_sources, open_whole_file_range, plan_whole_file_span, unscramble_head_at,
         whole_file_key, whole_file_part_url, whole_file_scrambled, whole_file_source_ok,
@@ -534,6 +535,9 @@ fn resolve_stream(
     json_cache: &JsonCacheMap,
     hdx_cache: &Arc<HdxPartCache>,
 ) -> Result<Value, String> {
+    if motchill::is_watch_url(target) {
+        return motchill::resolve_stream(target);
+    }
     let du_err = match get_or_extract(target, stream_cache) {
         Ok(_) => {
             return Ok(json!({
@@ -1209,6 +1213,55 @@ fn handle_hdx_seek(query: &str, hdx_cache: &Arc<HdxPartCache>) -> Result<Value, 
         }
     }
     Ok(json!({ "success": true, "offset": offset, "part": part }))
+}
+
+/// Relay one Motchill segment the engine signed, without its disguise, as it arrives.
+fn handle_mc_segment(mut stream: TcpStream, url: &str, referer: &str, sig: &str, head_only: bool) {
+    let segment = match motchill::open_segment(url, referer, sig) {
+        Ok(segment) => segment,
+        Err(err) => {
+            send_json_result_with_head(stream, Err(err), head_only);
+            return;
+        }
+    };
+    let length = segment
+        .length
+        .map(|len| format!("Content-Length: {len}\r\n"))
+        .unwrap_or_default();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {}\r\n\
+         {length}\
+         Cache-Control: public, max-age=86400\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Cross-Origin-Resource-Policy: cross-origin\r\n\
+         Connection: close\r\n\r\n",
+        segment.content_type
+    );
+    if stream.write_all(header.as_bytes()).is_err() || head_only {
+        let _ = stream.flush();
+        return;
+    }
+    let mut body = segment.body;
+    let _ = std::io::copy(&mut body, &mut stream);
+    let _ = stream.flush();
+}
+
+/// A 32-byte key kept in `path`, created on first use so signed links outlive restarts.
+fn load_or_create_key(path: &Path) -> [u8; 32] {
+    if let Ok(bytes) = fs::read(path) {
+        if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            return key;
+        }
+    }
+    let mut key = [0_u8; 32];
+    if getrandom::getrandom(&mut key).is_err() {
+        eprintln!("[WARN] No randomness for {}; links stay valid until restart", path.display());
+    }
+    if let Err(err) = fs::write(path, key) {
+        eprintln!("[WARN] Could not keep {}: {err}", path.display());
+    }
+    key
 }
 
 /// Read an HDX whole-file source for the Discord Activity.
@@ -2097,6 +2150,45 @@ fn handle_client(
         "/api/hdx/file" => {
             handle_hdx_file(stream, query, request.header("range"), head_only);
         }
+        "/api/mc/list" => {
+            let path = parse_query_param(query, "path").unwrap_or_default();
+            let page = parse_query_param(query, "page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            send_json_result_with_head(stream, motchill::list(&path, page), head_only);
+        }
+        "/api/mc/search" => {
+            let q = parse_query_param(query, "q").unwrap_or_default();
+            let page = parse_query_param(query, "page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            send_json_result_with_head(stream, motchill::search(&q, page), head_only);
+        }
+        "/api/mc/directories" => {
+            send_json_result_with_head(stream, motchill::directories(), head_only);
+        }
+        "/api/mc/film" => {
+            let slug = parse_query_param(query, "slug").unwrap_or_default();
+            send_json_result_with_head(stream, motchill::film(slug.trim()), head_only);
+        }
+        "/api/mc/playlist.m3u8" | "/api/mc/subs.m3u8" => {
+            let param = |name: &str| parse_query_param(query, name).unwrap_or_default();
+            let body = if path == "/api/mc/subs.m3u8" {
+                motchill::subtitle_playlist(&param("u"), &param("d"), &param("sig"))
+            } else {
+                motchill::playlist(&param("k"), &param("u"), &param("sig"), param("media") == "1")
+            };
+            match body {
+                Ok(text) => send_response_with_head(
+                    stream,
+                    "200 OK",
+                    "application/vnd.apple.mpegurl; charset=utf-8",
+                    text.as_bytes(),
+                    head_only,
+                ),
+                Err(err) => send_json_result_with_head(stream, Err(err), head_only),
+            }
+        }
+        "/api/mc/seg" => {
+            let param = |name: &str| parse_query_param(query, name).unwrap_or_default();
+            handle_mc_segment(stream, &param("u"), &param("r"), &param("sig"), head_only);
+        }
         "/api/skip" | "/skip" => {
             let source = parse_query_param(query, "source").unwrap_or_default();
             let id = parse_query_param(query, "id").unwrap_or_default();
@@ -2275,6 +2367,7 @@ fn run_server(bind_addr: &str) {
     });
     let web_root = configured_web_root();
     let data_dir = data_dir();
+    motchill::set_proxy_key(load_or_create_key(&data_dir.join("mc_proxy.key")));
     let account_store = match store::AccountStore::open(&data_dir) {
         Ok(store) => Some(Arc::new(store)),
         Err(error) => {

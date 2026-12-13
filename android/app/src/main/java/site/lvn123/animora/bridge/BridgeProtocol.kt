@@ -179,6 +179,7 @@ object BridgeProtocol {
         val source = when (film.opt("source")) {
             "avs" -> "avs"
             "kk" -> "kk"
+            "mc" -> "mc"
             else -> throw IllegalArgumentException("film.source")
         }
         val title = Limits.clip((film.opt("title") as? String)?.trim().orEmpty(), MAX_TITLE)

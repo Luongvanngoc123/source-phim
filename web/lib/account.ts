@@ -1,6 +1,6 @@
 import { originalUrl } from "./discordActivity";
 
-type FilmSource = "avs" | "kk";
+type FilmSource = "avs" | "kk" | "mc";
 
 export interface DiscordProfile {
   id: string;

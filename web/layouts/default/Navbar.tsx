@@ -219,6 +219,11 @@ const Navbar: React.FC<NavbarProps> = ({
                 TV Shows
               </Link>
             </li>
+            <li>
+              <Link href={paths.mcHome} className={menuClass}>
+                Motchill
+              </Link>
+            </li>
             <NavDropdown
               label="Anime"
               isOpen={openMenu === "anime"}

@@ -18,7 +18,7 @@ import { toFilmRef } from "@/lib/account";
 import { isDiscordActivity } from "@/lib/discordActivity";
 import { ensureHdxWorker } from "@/lib/hdx";
 import { useWatchProgress } from "@/lib/progress";
-import { isAnimoraApp } from "@/lib/nativeApp";
+import { isAnimoraApp, nativePlayerActive } from "@/lib/nativeApp";
 import { paths } from "@/lib/paths";
 import { useAsync } from "@/lib/useAsync";
 import { getSkipSegments, episodeNumber, type SkipSegment } from "@/lib/skip";
@@ -90,7 +90,8 @@ const XemPhim: NextPage = () => {
 
   useEffect(() => {
     setSkipSegments([]);
-    if (!film || !movie || !match) return undefined;
+    // The skip-intro service knows anime and KKPhim titles only.
+    if (!film || !movie || !match || movie.source === "mc") return undefined;
     const ep = episodeNumber(match.episode.name);
     if (ep === null) return undefined;
     const adjacent = nextEpisode ?? previousEpisode;
@@ -132,7 +133,7 @@ const XemPhim: NextPage = () => {
   // The app's player closes when the viewer picks the next episode or it moves on by itself;
   // the flag makes the next page hand that episode straight back to it.
   const playNextEpisode = useCallback(() => {
-    if (nextEpisode && isAnimoraApp()) {
+    if (nextEpisode && movie && nativePlayerActive(movie.source)) {
       try {
         window.sessionStorage.setItem(NATIVE_AUTOPLAY_KEY, nextEpisode.slug);
       } catch {
@@ -140,7 +141,7 @@ const XemPhim: NextPage = () => {
       }
     }
     goToNextEpisode();
-  }, [goToNextEpisode, nextEpisode]);
+  }, [goToNextEpisode, movie, nextEpisode]);
 
   const onEnded = useCallback(() => {
     if (autoNext) {
