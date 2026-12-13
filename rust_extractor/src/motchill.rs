@@ -47,16 +47,42 @@ static PAGE_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .build()
 });
 
-static MEDIA_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    ureq::AgentBuilder::new()
+/// Video hosts: Nguồn C's hosts refuse HTTP/1.1, so these requests go out over HTTP/2.
+static MEDIA_CLIENT: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
+    reqwest::blocking::Client::builder()
         .user_agent(DEFAULT_UA)
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(20))
-        .timeout_write(Duration::from_secs(10))
-        .max_idle_connections(64)
-        .max_idle_connections_per_host(16)
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(120))
+        .pool_max_idle_per_host(16)
         .build()
+        .expect("the HTTP client builds with static settings")
 });
+
+/// A request to a video host, with its player's Referer and Origin when it needs them.
+fn media_get(url: &str, referer: Option<&str>) -> Result<reqwest::blocking::Response, String> {
+    let mut req = MEDIA_CLIENT.get(url);
+    if let Some(referer) = referer.filter(|r| !r.is_empty()) {
+        req = req.header("Referer", referer);
+        if let Some(origin) = origin_of(referer) {
+            req = req.header("Origin", origin);
+        }
+    }
+    req.send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|e| format!("UPSTREAM_DOWN: Máy chủ phim không trả lời ({})", error_chain(&e)))
+}
+
+/// An error and its causes on one line; reqwest's own message leaves out why a request failed.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        text.push_str(": ");
+        text.push_str(&inner.to_string());
+        cause = inner.source();
+    }
+    text
+}
 
 // ───────────────────────────── small infrastructure ─────────────────────────────
 
@@ -725,16 +751,8 @@ struct Built {
 }
 
 fn get_text(url: &str, referer: Option<&str>) -> Result<String, String> {
-    let mut req = MEDIA_AGENT.get(url);
-    if let Some(referer) = referer {
-        req = req.set("Referer", referer);
-        if let Some(origin) = origin_of(referer) {
-            req = req.set("Origin", origin);
-        }
-    }
-    req.call()
-        .map_err(|e| format!("UPSTREAM_DOWN: Máy chủ phim không trả lời ({e})"))?
-        .into_string()
+    media_get(url, referer)?
+        .text()
         .map_err(|e| format!("UPSTREAM_DOWN: Không đọc được danh sách phát ({e})"))
 }
 
@@ -839,14 +857,16 @@ fn subtitle_url(vtt: &str, seconds: u64) -> String {
 
 /// POST `body` to a `streamc.xyz` embed as its own player does, and read the JSON reply.
 fn post_embed(embed: &str, origin: &str, body: &Value) -> Result<Value, String> {
-    let reply = MEDIA_AGENT
+    let reply = MEDIA_CLIENT
         .post(embed)
-        .set("Content-Type", "application/json")
-        .set("Origin", origin)
-        .set("Referer", embed)
-        .send_string(&body.to_string())
+        .header("Content-Type", "application/json")
+        .header("Origin", origin)
+        .header("Referer", embed)
+        .body(body.to_string())
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|e| format!("UPSTREAM_DOWN: Nguồn C không mở được tập này ({e})"))?
-        .into_string()
+        .text()
         .map_err(|e| format!("UPSTREAM_DOWN: Nguồn C trả lời dở dang ({e})"))?;
     serde_json::from_str(&reply).map_err(|e| format!("UPSTREAM_DOWN: Nguồn C trả lời lạ ({e})"))
 }
@@ -1072,17 +1092,11 @@ pub fn open_segment(url: &str, referer: &str, sig: &str) -> Result<Segment, Stri
     if !signed(&["seg", url, referer], sig) {
         return Err("BAD_REQUEST: Chữ ký đoạn phim không hợp lệ".into());
     }
-    let mut req = MEDIA_AGENT.get(url);
-    if !referer.is_empty() {
-        req = req.set("Referer", referer);
-        if let Some(origin) = origin_of(referer) {
-            req = req.set("Origin", origin);
-        }
-    }
-    let resp = req.call().map_err(|e| format!("UPSTREAM_DOWN: Không tải được đoạn phim ({e})"))?;
-    let length = resp.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok());
-    let upstream_type = resp.header("Content-Type").unwrap_or("application/octet-stream").to_string();
-    let mut reader = resp.into_reader();
+    let resp = media_get(url, Some(referer))?;
+    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let length = header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok());
+    let upstream_type = header("Content-Type").unwrap_or_else(|| "application/octet-stream".into());
+    let mut reader = resp;
     let mut head = vec![0_u8; TS_SEARCH_BYTES + 2 * TS_PACKET + 1];
     let mut filled = 0;
     while filled < head.len() {

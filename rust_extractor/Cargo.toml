@@ -12,6 +12,7 @@ ctr = "0.9"
 getrandom = "0.2"
 hmac = "0.12"
 md-5 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rusty-chromaprint = "0.3"
 serde = { version = "1.0", features = ["derive"] }

@@ -46,6 +46,7 @@ An empty `data-link` means the server has no copy of the episode.
    grant the player sends `{"action":"issue","bootstrap":<token>,…}`.
 3. The playlist lists 2-second MPEG-TS segments on another host (e.g. `sings10.amass2.top/<hash>/streamaaa0000.png`).
    Segments answer only with the embed's `Referer`/`Origin` and allow only that origin cross-origin.
+4. Every Nguồn C host (embed, playlist, segments) answers 403 to HTTP/1.1; requests must use HTTP/2.
 
 ### 2.2 VSMov (`streamvsmov.com`)
 - The embed page defines `baseUrl`, `videoHash`, `enableSignedUrl`/`signedMasterUrl` and `subtitles`.
