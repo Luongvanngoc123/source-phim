@@ -852,6 +852,18 @@ function WebVideoPlayer({
                 // Soft subtitles (Motchill's VSMov copies carry Vietnamese and English files) come
                 // as HLS subtitle tracks: show the default one and let the viewer switch or hide it.
                 let subtitleSettingAdded = false;
+                // Cues sit on the bottom line by default, under the player's control bar; lift
+                // them two lines so they stay readable while the controls show.
+                const liftCues = (event: Event) => {
+                  for (const cue of Array.from((event.target as TextTrack).activeCues ?? [])) {
+                    if (cue instanceof VTTCue && cue.line === "auto") {
+                      cue.line = -3;
+                    }
+                  }
+                };
+                video.textTracks.addEventListener("addtrack", (event) => {
+                  event.track?.addEventListener("cuechange", liftCues);
+                });
                 hls.on(HlsClass.Events.SUBTITLE_TRACKS_UPDATED, (_event, data) => {
                   if (cancelled || !hls || data.subtitleTracks.length === 0) {
                     return;
