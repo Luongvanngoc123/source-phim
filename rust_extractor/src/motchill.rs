@@ -313,17 +313,10 @@ fn host_of(url: &str) -> Option<&str> {
 
 // ───────────────────────────── site pages ─────────────────────────────
 
-/// How the engine reaches the site. Vietnamese ISPs block it by DNS and SNI, so it is read
-/// through the ProtonVPN container's HTTP proxy (`MOTCHILL_PROXY`, e.g.
-/// `http://motchill-vpn:8888`); without one, through a relay (`MOTCHILL_RELAY`, a Cloudflare
-/// Worker that answers only with `MOTCHILL_RELAY_KEY`); without either, directly.
-enum SiteRoute {
-    Proxy(ureq::Agent),
-    Relay { agent: ureq::Agent, base: String, key: String },
-    Direct(ureq::Agent),
-}
-
-fn page_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+/// The agent for the site. Vietnamese ISPs block it by DNS and SNI, so it is read through the
+/// ProtonVPN container's HTTP proxy (`MOTCHILL_PROXY`, `http://motchill-vpn:8888`); only
+/// without one does the engine try the site directly.
+static SITE_AGENT: LazyLock<Result<ureq::Agent, String>> = LazyLock::new(|| {
     let mut builder = ureq::AgentBuilder::new()
         .user_agent(DEFAULT_UA)
         .timeout_connect(Duration::from_secs(8))
@@ -331,39 +324,22 @@ fn page_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
         .timeout_write(Duration::from_secs(10))
         .max_idle_connections(16)
         .max_idle_connections_per_host(8);
-    if let Some(proxy) = proxy {
+    let proxy = std::env::var("MOTCHILL_PROXY").unwrap_or_default();
+    if !proxy.trim().is_empty() {
+        let proxy = ureq::Proxy::new(proxy.trim())
+            .map_err(|e| format!("UNAVAILABLE: MOTCHILL_PROXY không hợp lệ ({e})"))?;
         builder = builder.proxy(proxy);
     }
-    builder.build()
-}
-
-static SITE_ROUTE: LazyLock<Result<SiteRoute, String>> = LazyLock::new(|| {
-    let env = |name: &str| {
-        std::env::var(name).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
-    };
-    if let Some(proxy) = env("MOTCHILL_PROXY") {
-        let proxy = ureq::Proxy::new(&proxy)
-            .map_err(|e| format!("UNAVAILABLE: MOTCHILL_PROXY không hợp lệ ({e})"))?;
-        return Ok(SiteRoute::Proxy(page_agent(Some(proxy))));
-    }
-    if let Some(base) = env("MOTCHILL_RELAY") {
-        return Ok(SiteRoute::Relay {
-            agent: page_agent(None),
-            base: base.trim_end_matches('/').to_string(),
-            key: env("MOTCHILL_RELAY_KEY").unwrap_or_default(),
-        });
-    }
-    Ok(SiteRoute::Direct(page_agent(None)))
+    Ok(builder.build())
 });
 
-/// A request for `path` on the site along the configured route.
+/// A request for `path` on the site.
 fn site_request(path: &str) -> Result<ureq::Request, String> {
-    let route = SITE_ROUTE.as_ref().map_err(String::clone)?;
-    let req = match route {
-        SiteRoute::Proxy(agent) | SiteRoute::Direct(agent) => agent.get(&format!("{SITE}{path}")),
-        SiteRoute::Relay { agent, base, key } => agent.get(&format!("{base}{path}")).set("X-Relay-Key", key),
-    };
-    Ok(req.set("Referer", &format!("{SITE}/")).set("Accept-Language", "vi-VN,vi;q=0.9"))
+    let agent = SITE_AGENT.as_ref().map_err(String::clone)?;
+    Ok(agent
+        .get(&format!("{SITE}{path}"))
+        .set("Referer", &format!("{SITE}/"))
+        .set("Accept-Language", "vi-VN,vi;q=0.9"))
 }
 
 /// Call the site, once more after a network failure or a server error.

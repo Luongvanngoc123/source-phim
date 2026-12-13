@@ -15,10 +15,8 @@ services:
       - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
       - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:-}
       # Motchill is blocked by Vietnamese ISPs: its pages and posters are read through the
-      # ProtonVPN container below (set by ./vpn-login.sh), or else through the relay.
+      # ProtonVPN container below (set by ./vpn-login.sh).
       - MOTCHILL_PROXY=${MOTCHILL_PROXY:-}
-      - MOTCHILL_RELAY=${MOTCHILL_RELAY:-}
-      - MOTCHILL_RELAY_KEY=${MOTCHILL_RELAY_KEY:-}
     ports:
       - "127.0.0.1:8095:8095"
       - "172.18.0.1:8095:8095"

@@ -6,9 +6,9 @@ three servers. The engine (`rust_extractor/src/motchill.rs`) reads the HTML and 
 
 Vietnamese ISPs block `motchilln.me` by DNS and SNI, for the server and for viewers alike. The engine reads the
 site through the `motchill-vpn` container (Gluetun + ProtonVPN, started by `bash vpn-login.sh`): only the
-engine's requests to `motchilln.me` use that container's HTTP proxy (`MOTCHILL_PROXY`). Until the VPN is on,
-it reads the site through a Cloudflare Worker, `motchill-relay` (`MOTCHILL_RELAY`, `MOTCHILL_RELAY_KEY`).
-Viewers load posters from the engine (`/mc-img/…` on `PUBLIC_CDN_ORIGIN`), never from the site.
+engine's requests to `motchilln.me` use that container's HTTP proxy (`MOTCHILL_PROXY`); everything else on the
+server keeps its normal connection. Viewers load posters from the engine (`/mc-img/…` on `PUBLIC_CDN_ORIGIN`),
+never from the site.
 
 ## 1. Site pages
 

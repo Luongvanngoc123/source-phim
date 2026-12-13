@@ -22,7 +22,7 @@ if [ "${1:-}" = "off" ]; then
   set_env MOTCHILL_PROXY ""
   docker compose up -d avs-api
   docker compose --profile vpn stop motchill-vpn || true
-  echo "Đã tắt VPN cho Motchill."
+  echo "Đã tắt VPN cho Motchill. Nhà mạng chặn Motchill, nên nguồn này ngừng chạy cho tới khi bật lại: bash vpn-login.sh"
   exit 0
 fi
 
