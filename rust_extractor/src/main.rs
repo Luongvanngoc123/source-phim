@@ -962,6 +962,29 @@ fn handle_image_proxy(
     send_image_response(stream, "200 OK", &content_type, &body, head_only);
 }
 
+/// A Motchill poster: read along the engine's route to the site (which ISPs block for viewers)
+/// and kept in the image cache; the long cache lifetime lets Cloudflare keep it at the edge.
+fn handle_mc_image(stream: TcpStream, rest: &str, cache: &ImageCacheMap, head_only: bool) {
+    let key = format!("mc-img/{rest}");
+    let cached = cache
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|(ts, _, _)| ts.elapsed() < IMAGE_CACHE_TTL)
+        .map(|(_, content_type, bytes)| (content_type.clone(), bytes.clone()));
+    if let Some((content_type, bytes)) = cached {
+        send_image_response(stream, "200 OK", &content_type, &bytes, head_only);
+        return;
+    }
+    match motchill::image(rest) {
+        Ok((content_type, body)) => {
+            send_image_response(stream, "200 OK", &content_type, &body, head_only);
+            cache_image(&mut cache.lock().unwrap(), key, content_type, body);
+        }
+        Err(err) => send_json_result_with_head(stream, Err(err), head_only),
+    }
+}
+
 /// The only part size the proxy signs for; it matches what the backup player uses.
 const HDX_CHUNK: u64 = 2_097_152;
 
@@ -1987,6 +2010,9 @@ fn handle_client(
         p if p.starts_with("/data/") => {
             handle_image_proxy(stream, p, &image_cache, head_only);
         }
+        p if p.starts_with("/mc-img/") => {
+            handle_mc_image(stream, &p["/mc-img/".len()..], &image_cache, head_only);
+        }
         "/api/home" | "/home" => {
             let page = parse_page_param(query);
             let key = format!("home:{page}");
@@ -2167,21 +2193,24 @@ fn handle_client(
             let slug = parse_query_param(query, "slug").unwrap_or_default();
             send_json_result_with_head(stream, motchill::film(slug.trim()), head_only);
         }
-        "/api/mc/playlist.m3u8" | "/api/mc/subs.m3u8" => {
+        "/api/mc/playlist.m3u8" | "/api/mc/subs.m3u8" | "/api/mc/subs.vtt" => {
             let param = |name: &str| parse_query_param(query, name).unwrap_or_default();
-            let body = if path == "/api/mc/subs.m3u8" {
-                motchill::subtitle_playlist(&param("u"), &param("d"), &param("sig"))
-            } else {
-                motchill::playlist(&param("k"), &param("u"), &param("sig"), param("media") == "1")
+            let (body, content_type) = match path {
+                "/api/mc/subs.vtt" => (
+                    motchill::subtitle_file(&param("u"), &param("t"), &param("sig")),
+                    "text/vtt; charset=utf-8",
+                ),
+                "/api/mc/subs.m3u8" => (
+                    motchill::subtitle_playlist(&param("u"), &param("d"), &param("t"), &param("sig")),
+                    "application/vnd.apple.mpegurl; charset=utf-8",
+                ),
+                _ => (
+                    motchill::playlist(&param("k"), &param("u"), &param("sig"), param("media") == "1"),
+                    "application/vnd.apple.mpegurl; charset=utf-8",
+                ),
             };
             match body {
-                Ok(text) => send_response_with_head(
-                    stream,
-                    "200 OK",
-                    "application/vnd.apple.mpegurl; charset=utf-8",
-                    text.as_bytes(),
-                    head_only,
-                ),
+                Ok(text) => send_response_with_head(stream, "200 OK", content_type, text.as_bytes(), head_only),
                 Err(err) => send_json_result_with_head(stream, Err(err), head_only),
             }
         }

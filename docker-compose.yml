@@ -14,6 +14,9 @@ services:
       - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:-}
       - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
       - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:-}
+      # Motchill is blocked by Vietnamese ISPs: its pages and posters are read through the
+      # ProtonVPN container below (set by ./vpn-login.sh), or else through the relay.
+      - MOTCHILL_PROXY=${MOTCHILL_PROXY:-}
       - MOTCHILL_RELAY=${MOTCHILL_RELAY:-}
       - MOTCHILL_RELAY_KEY=${MOTCHILL_RELAY_KEY:-}
     ports:
@@ -21,6 +24,28 @@ services:
       - "172.18.0.1:8095:8095"
     volumes:
       - avs-accounts:/data
+
+  # ProtonVPN for Motchill only: the engine sends just its motchilln.me requests to this
+  # container's HTTP proxy, so the rest of the server keeps its normal connection.
+  # Started by ./vpn-login.sh, which writes the Proton login to vpn.env.
+  motchill-vpn:
+    image: qmcgaw/gluetun:v3
+    container_name: motchill-vpn
+    profiles: ["vpn"]
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - path: ./vpn.env
+        required: false
+    environment:
+      - VPN_SERVICE_PROVIDER=protonvpn
+      - HTTPPROXY=on
+      - HTTPPROXY_LISTENING_ADDRESS=:8888
+      - HTTPPROXY_STEALTH=on
+      - TZ=Asia/Ho_Chi_Minh
 
 volumes:
   avs-accounts:

@@ -849,6 +849,45 @@ function WebVideoPlayer({
                   });
                 }
                 hls = new HlsClass(config);
+                // Soft subtitles (Motchill's VSMov copies carry Vietnamese and English files) come
+                // as HLS subtitle tracks: show the default one and let the viewer switch or hide it.
+                let subtitleSettingAdded = false;
+                hls.on(HlsClass.Events.SUBTITLE_TRACKS_UPDATED, (_event, data) => {
+                  if (cancelled || !hls || data.subtitleTracks.length === 0) {
+                    return;
+                  }
+                  const chosen = Math.max(
+                    0,
+                    data.subtitleTracks.findIndex((track) => track.default),
+                  );
+                  hls.subtitleTrack = chosen;
+                  hls.subtitleDisplay = true;
+                  if (subtitleSettingAdded) {
+                    return;
+                  }
+                  subtitleSettingAdded = true;
+                  currentArt.setting.add({
+                    name: "subtitle-track",
+                    html: "Phụ đề",
+                    tooltip: data.subtitleTracks[chosen].name,
+                    selector: [
+                      ...data.subtitleTracks.map((track, index) => ({
+                        html: track.name,
+                        default: index === chosen,
+                        track: index,
+                      })),
+                      { html: "Tắt", default: false, track: -1 },
+                    ],
+                    onSelect(item) {
+                      const track = typeof item.track === "number" ? item.track : -1;
+                      if (hls) {
+                        hls.subtitleDisplay = track >= 0;
+                        hls.subtitleTrack = track;
+                      }
+                      return item.html;
+                    },
+                  });
+                });
                 hls.on(HlsClass.Events.ERROR, (_event, data: ErrorData) => {
                   if (cancelled) {
                     return;

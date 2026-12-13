@@ -9,8 +9,11 @@ web/out/
 # Account database of the engine (DATA_DIR)
 data/
 rust_extractor/data/
-# Secrets for docker compose (DISCORD_CLIENT_SECRET, ...)
+# Secrets for docker compose (DISCORD_CLIENT_SECRET, ...) and the ProtonVPN login
 .env
+.env.tmp
+vpn.env
+vpn.env.tmp
 # Android app build outputs, local SDK path and signing keys
 android/.gradle/
 android/.kotlin/

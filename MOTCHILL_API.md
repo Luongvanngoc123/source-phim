@@ -4,10 +4,11 @@ Motchill is a WordPress site (theme `ophim-theme-motchill-wp`) over three video 
 catalog API of its own: lists, film pages and episodes are server-rendered HTML, and each episode offers up to
 three servers. The engine (`rust_extractor/src/motchill.rs`) reads the HTML and exposes it as JSON.
 
-Vietnamese ISPs block `motchilln.me` by DNS and SNI. The engine reads the site through a Cloudflare Worker,
-`motchill-relay` (`MOTCHILL_RELAY`, `MOTCHILL_RELAY_KEY` in the engine environment). Site pages need the
-`X-Relay-Key` header; poster images under `/wp-content/uploads/` are public, so viewers load them through the
-relay too.
+Vietnamese ISPs block `motchilln.me` by DNS and SNI, for the server and for viewers alike. The engine reads the
+site through the `motchill-vpn` container (Gluetun + ProtonVPN, started by `bash vpn-login.sh`): only the
+engine's requests to `motchilln.me` use that container's HTTP proxy (`MOTCHILL_PROXY`). Until the VPN is on,
+it reads the site through a Cloudflare Worker, `motchill-relay` (`MOTCHILL_RELAY`, `MOTCHILL_RELAY_KEY`).
+Viewers load posters from the engine (`/mc-img/…` on `PUBLIC_CDN_ORIGIN`), never from the site.
 
 ## 1. Site pages
 
@@ -54,6 +55,9 @@ An empty `data-link` means the server has no copy of the episode.
 - Segments (`pNN.streamvsmov.com/file/…/file-tiktok_<n>.png`) are MPEG-TS behind a PNG header (the TS starts at
   about byte 633) and are not readable cross-origin.
 - Subtitles are WebVTT files (`/video/<uuid>/subtitle/<lang>_….vtt`, CORS `*`); the video carries none.
+  The files count from the start of the video and carry no `X-TIMESTAMP-MAP`, while the video's first timestamp
+  is about 1.4 s (PTS 126000): players that read cues on the MPEG-TS clock (hls.js, ExoPlayer) would show every
+  line that much early.
 
 ## 3. Engine endpoints
 
@@ -65,8 +69,10 @@ An empty `data-link` means the server has no copy of the episode.
 | `GET /api/mc/film?slug=<slug>` | detail plus `servers:[{name,episodes:[{name,slug,watch_url}]}]`; 404 for an unknown film |
 | `GET /api/stream?url=<episode url>` | `{success,type:"hls",server,url:"/api/mc/playlist.m3u8?…",adFilter}` from the first server that plays, in the order main → Nguồn C → VSMov |
 | `GET /api/mc/playlist.m3u8?k=&u=&sig=` | the media playlist; for VSMov with subtitles a master with `#EXT-X-MEDIA` subtitle tracks |
-| `GET /api/mc/subs.m3u8?u=&d=&sig=` | one WebVTT file as a subtitle playlist |
+| `GET /api/mc/subs.m3u8?u=&d=&t=&sig=` | one subtitle file as a subtitle playlist |
+| `GET /api/mc/subs.vtt?u=&t=&sig=` | the subtitle file with `X-TIMESTAMP-MAP=MPEGTS:<t>,LOCAL:00:00:00.000`, `t` being the first timestamp read from the video's first segment, so lines show in sync |
 | `GET /api/mc/seg?u=&r=&sig=` | a Nguồn C / VSMov segment read with its host's `Referer`, without the PNG header |
+| `GET /mc-img/<year>/<month>/<file>` | a poster from `wp-content/uploads/`, cached in memory and at the Cloudflare edge |
 
 `main` playlists keep absolute links to the KKPhim CDN (`adFilter: true`: players cut the ad breaks as for KKPhim).
 Nguồn C and VSMov segments go through `/api/mc/seg`. Every link that makes the engine fetch something carries an

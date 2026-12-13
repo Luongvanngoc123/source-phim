@@ -24,8 +24,14 @@ use std::time::{Duration, Instant};
 
 pub const SITE: &str = "https://motchilln.me";
 
-/// The site answers about one page a second; more than a few at once gets connections refused.
+/// Site pages in flight at once; the site is slow to build them, so a few at a time is plenty.
 const MAX_SITE_REQUESTS: usize = 4;
+/// Posters in flight at once: a list page names 92 of them.
+const MAX_IMAGE_REQUESTS: usize = 8;
+/// A poster is tens of kilobytes; anything far larger is not one.
+const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// How much of a segment's head is searched for its first timestamps.
+const PTS_SEARCH_BYTES: usize = 256 * 1024;
 const LIST_TTL: Duration = Duration::from_secs(300);
 const FILM_TTL: Duration = Duration::from_secs(600);
 const WATCH_TTL: Duration = Duration::from_secs(1200);
@@ -35,17 +41,6 @@ const PLAYLIST_TTL: Duration = Duration::from_secs(1500);
 /// How far into a proxied segment its MPEG-TS start is looked for.
 const TS_SEARCH_BYTES: usize = 8192;
 const TS_PACKET: usize = 188;
-
-static PAGE_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    ureq::AgentBuilder::new()
-        .user_agent(DEFAULT_UA)
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(20))
-        .timeout_write(Duration::from_secs(10))
-        .max_idle_connections(16)
-        .max_idle_connections_per_host(8)
-        .build()
-});
 
 /// Video hosts: Nguồn C's hosts refuse HTTP/1.1, so these requests go out over HTTP/2.
 static MEDIA_CLIENT: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
@@ -132,30 +127,32 @@ static WATCH_CACHE: LazyLock<TtlCache> = LazyLock::new(|| TtlCache::new(WATCH_TT
 static DIRECTORY_CACHE: LazyLock<TtlCache> = LazyLock::new(|| TtlCache::new(DIRECTORY_TTL, 2));
 static PLAYLIST_CACHE: LazyLock<TtlCache> = LazyLock::new(|| TtlCache::new(PLAYLIST_TTL, 256));
 
-/// Caps the requests in flight to the site.
+/// Caps the requests in flight to one kind of upstream.
 struct Gate {
+    max: usize,
     busy: Mutex<usize>,
     freed: Condvar,
 }
 
-static SITE_GATE: Gate = Gate { busy: Mutex::new(0), freed: Condvar::new() };
+static SITE_GATE: Gate = Gate { max: MAX_SITE_REQUESTS, busy: Mutex::new(0), freed: Condvar::new() };
+static IMAGE_GATE: Gate = Gate { max: MAX_IMAGE_REQUESTS, busy: Mutex::new(0), freed: Condvar::new() };
 
-fn through_gate<T>(work: impl FnOnce() -> T) -> T {
+fn through_gate<T>(gate: &'static Gate, work: impl FnOnce() -> T) -> T {
     {
-        let mut busy = SITE_GATE.busy.lock().unwrap();
-        while *busy >= MAX_SITE_REQUESTS {
-            busy = SITE_GATE.freed.wait(busy).unwrap();
+        let mut busy = gate.busy.lock().unwrap();
+        while *busy >= gate.max {
+            busy = gate.freed.wait(busy).unwrap();
         }
         *busy += 1;
     }
-    struct Release;
+    struct Release(&'static Gate);
     impl Drop for Release {
         fn drop(&mut self) {
-            *SITE_GATE.busy.lock().unwrap() -= 1;
-            SITE_GATE.freed.notify_one();
+            *self.0.busy.lock().unwrap() -= 1;
+            self.0.freed.notify_one();
         }
     }
-    let _release = Release;
+    let _release = Release(gate);
     work()
 }
 
@@ -241,15 +238,24 @@ fn absolute(src: &str) -> String {
     }
 }
 
-/// A site image as viewers load it: through the relay when one is set, since the ISPs that
-/// block the site block its images too.
+/// A site image as viewers load it: from the engine's own image route on the image host,
+/// since the ISPs that block the site block its images too.
 fn image_url(src: &str) -> String {
     let url = absolute(src);
-    match (RELAY.as_ref(), url.strip_prefix(SITE)) {
-        (Some(relay), Some(path)) if path.starts_with("/wp-content/") => format!("{}{path}", relay.base),
-        _ => url,
+    match url.strip_prefix(SITE).and_then(|path| path.strip_prefix("/wp-content/uploads/")) {
+        Some(rest) => format!("{}/mc-img/{rest}", IMAGE_ORIGIN.as_str()),
+        None => url,
     }
 }
+
+/// The engine's public image host (`PUBLIC_CDN_ORIGIN`, as for the anime posters).
+static IMAGE_ORIGIN: LazyLock<String> = LazyLock::new(|| {
+    std::env::var("PUBLIC_CDN_ORIGIN")
+        .ok()
+        .map(|origin| origin.trim().trim_end_matches('/').to_string())
+        .filter(|origin| !origin.is_empty())
+        .unwrap_or_else(|| "https://cdn1.lvn123.site".into())
+});
 
 /// The site keeps each film's wide key art beside its vertical poster.
 fn backdrop_of(poster: &str) -> String {
@@ -307,54 +313,124 @@ fn host_of(url: &str) -> Option<&str> {
 
 // ───────────────────────────── site pages ─────────────────────────────
 
-/// Where site pages are read from. Vietnamese ISPs block the site by DNS and SNI, so the
-/// engine can read it through a relay (`MOTCHILL_RELAY`, a Cloudflare Worker) that answers
-/// pages only with its key (`MOTCHILL_RELAY_KEY`).
-struct Relay {
-    base: String,
-    key: String,
+/// How the engine reaches the site. Vietnamese ISPs block it by DNS and SNI, so it is read
+/// through the ProtonVPN container's HTTP proxy (`MOTCHILL_PROXY`, e.g.
+/// `http://motchill-vpn:8888`); without one, through a relay (`MOTCHILL_RELAY`, a Cloudflare
+/// Worker that answers only with `MOTCHILL_RELAY_KEY`); without either, directly.
+enum SiteRoute {
+    Proxy(ureq::Agent),
+    Relay { agent: ureq::Agent, base: String, key: String },
+    Direct(ureq::Agent),
 }
 
-static RELAY: LazyLock<Option<Relay>> = LazyLock::new(|| {
-    let base = std::env::var("MOTCHILL_RELAY").ok()?.trim().trim_end_matches('/').to_string();
-    let key = std::env::var("MOTCHILL_RELAY_KEY").unwrap_or_default();
-    (!base.is_empty()).then_some(Relay { base, key })
+fn page_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent(DEFAULT_UA)
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(20))
+        .timeout_write(Duration::from_secs(10))
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
+
+static SITE_ROUTE: LazyLock<Result<SiteRoute, String>> = LazyLock::new(|| {
+    let env = |name: &str| {
+        std::env::var(name).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    };
+    if let Some(proxy) = env("MOTCHILL_PROXY") {
+        let proxy = ureq::Proxy::new(&proxy)
+            .map_err(|e| format!("UNAVAILABLE: MOTCHILL_PROXY không hợp lệ ({e})"))?;
+        return Ok(SiteRoute::Proxy(page_agent(Some(proxy))));
+    }
+    if let Some(base) = env("MOTCHILL_RELAY") {
+        return Ok(SiteRoute::Relay {
+            agent: page_agent(None),
+            base: base.trim_end_matches('/').to_string(),
+            key: env("MOTCHILL_RELAY_KEY").unwrap_or_default(),
+        });
+    }
+    Ok(SiteRoute::Direct(page_agent(None)))
 });
 
-fn fetch_site(path: &str) -> Result<String, String> {
-    let url = format!("{}{path}", RELAY.as_ref().map_or(SITE, |r| r.base.as_str()));
-    through_gate(|| {
-        let mut last = String::new();
-        for attempt in 0..2 {
-            if attempt > 0 {
-                thread::sleep(Duration::from_millis(500));
-            }
-            let mut req = PAGE_AGENT
-                .get(&url)
-                .set("Referer", &format!("{SITE}/"))
-                .set("Accept-Language", "vi-VN,vi;q=0.9");
-            if let Some(relay) = RELAY.as_ref() {
-                req = req.set("X-Relay-Key", &relay.key);
-            }
-            match req.call() {
-                Ok(resp) => {
-                    return resp
-                        .into_string()
-                        .map_err(|e| format!("UPSTREAM_DOWN: Không đọc được trang Motchill: {e}"))
-                }
-                Err(ureq::Error::Status(404, _)) => {
-                    return Err("NOT_FOUND: Không tìm thấy trang này trên Motchill".into())
-                }
-                Err(ureq::Error::Status(code, _)) => {
-                    last = format!("mã {code}");
-                    if code < 500 && code != 429 {
-                        break;
-                    }
-                }
-                Err(err) => last = err.to_string(),
-            }
+/// A request for `path` on the site along the configured route.
+fn site_request(path: &str) -> Result<ureq::Request, String> {
+    let route = SITE_ROUTE.as_ref().map_err(String::clone)?;
+    let req = match route {
+        SiteRoute::Proxy(agent) | SiteRoute::Direct(agent) => agent.get(&format!("{SITE}{path}")),
+        SiteRoute::Relay { agent, base, key } => agent.get(&format!("{base}{path}")).set("X-Relay-Key", key),
+    };
+    Ok(req.set("Referer", &format!("{SITE}/")).set("Accept-Language", "vi-VN,vi;q=0.9"))
+}
+
+/// Call the site, once more after a network failure or a server error.
+fn call_site(path: &str) -> Result<ureq::Response, String> {
+    let mut last = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(500));
         }
-        Err(format!("UPSTREAM_DOWN: Motchill không phản hồi ({last})"))
+        match site_request(path)?.call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(404, _)) => {
+                return Err("NOT_FOUND: Không tìm thấy trang này trên Motchill".into())
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                last = format!("mã {code}");
+                if code < 500 && code != 429 {
+                    break;
+                }
+            }
+            Err(err) => last = err.to_string(),
+        }
+    }
+    Err(format!("UPSTREAM_DOWN: Motchill không phản hồi ({last})"))
+}
+
+fn fetch_site(path: &str) -> Result<String, String> {
+    through_gate(&SITE_GATE, || {
+        call_site(path)?
+            .into_string()
+            .map_err(|e| format!("UPSTREAM_DOWN: Không đọc được trang Motchill: {e}"))
+    })
+}
+
+/// A poster path under the site's `wp-content/uploads/`: `<year>/<month>/<file>.<image ext>`.
+fn valid_image_path(rest: &str) -> bool {
+    let parts: Vec<&str> = rest.split('/').collect();
+    let digits = |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
+    let [year, month, file] = parts.as_slice() else {
+        return false;
+    };
+    let lower = file.to_ascii_lowercase();
+    digits(year, 4)
+        && digits(month, 2)
+        && (5..=200).contains(&file.len())
+        && !file.starts_with('.')
+        && file.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && [".webp", ".jpg", ".jpeg", ".png", ".gif"].iter().any(|ext| lower.ends_with(ext))
+}
+
+/// `/mc-img/<year>/<month>/<file>`: one poster, read along the site route.
+pub fn image(rest: &str) -> Result<(String, Vec<u8>), String> {
+    if !valid_image_path(rest) {
+        return Err("BAD_REQUEST: Đường dẫn ảnh không hợp lệ".into());
+    }
+    through_gate(&IMAGE_GATE, || {
+        let resp = call_site(&format!("/wp-content/uploads/{rest}"))?;
+        let content_type = resp.header("Content-Type").unwrap_or("").to_string();
+        if !content_type.starts_with("image/") {
+            return Err("UPSTREAM_DOWN: Motchill không trả ảnh".into());
+        }
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(MAX_IMAGE_BYTES)
+            .read_to_end(&mut body)
+            .map_err(|e| format!("UPSTREAM_DOWN: Ảnh bị ngắt giữa chừng ({e})"))?;
+        Ok((content_type, body))
     })
 }
 
@@ -846,13 +922,85 @@ fn playlist_url(kind: Kind, link: &str) -> String {
     )
 }
 
-fn subtitle_url(vtt: &str, seconds: u64) -> String {
-    let seconds = seconds.to_string();
+fn subtitle_url(vtt: &str, seconds: u64, first_pts: u64) -> String {
+    let (seconds, first_pts) = (seconds.to_string(), first_pts.to_string());
     format!(
-        "/api/mc/subs.m3u8?u={}&d={seconds}&sig={}",
+        "/api/mc/subs.m3u8?u={}&d={seconds}&t={first_pts}&sig={}",
         url_encode(vtt),
-        sign(&["sub", vtt, &seconds])
+        sign(&["sub", vtt, &seconds, &first_pts])
     )
+}
+
+/// The earliest presentation timestamp (90 kHz) among the first PES packet of each stream in
+/// the head of an MPEG-TS segment.
+pub fn first_pts(ts: &[u8]) -> Option<u64> {
+    let mut seen: Vec<u16> = Vec::new();
+    let mut earliest: Option<u64> = None;
+    for packet in ts.chunks_exact(TS_PACKET) {
+        if packet[0] != 0x47 {
+            break;
+        }
+        let unit_start = packet[1] & 0x40 != 0;
+        let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
+        let adaptation = (packet[3] >> 4) & 3;
+        if !unit_start || adaptation == 0 || adaptation == 2 || seen.contains(&pid) {
+            continue;
+        }
+        let payload = if adaptation == 3 { 5 + usize::from(packet[4]) } else { 4 };
+        let Some(pes) = packet.get(payload..) else { continue };
+        // A PES header with a PTS; tables (PAT, PMT) start with a pointer field instead.
+        if pes.len() < 14 || pes[..3] != [0, 0, 1] || pes[7] & 0x80 == 0 {
+            continue;
+        }
+        seen.push(pid);
+        let pts = (u64::from(pes[9] >> 1) & 7) << 30
+            | u64::from(pes[10]) << 22
+            | u64::from(pes[11] >> 1) << 15
+            | u64::from(pes[12]) << 7
+            | u64::from(pes[13] >> 1);
+        earliest = Some(earliest.map_or(pts, |e| e.min(pts)));
+    }
+    earliest
+}
+
+/// The first timestamp of a relayed segment, read from its head.
+fn segment_first_pts(url: &str, referer: &str) -> Result<u64, String> {
+    let mut resp = media_get(url, Some(referer))?;
+    let mut head = vec![0_u8; PTS_SEARCH_BYTES];
+    let mut filled = 0;
+    while filled < head.len() {
+        match resp.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(format!("UPSTREAM_DOWN: Đoạn phim đầu bị ngắt ({e})")),
+        }
+    }
+    head.truncate(filled);
+    first_pts(&head[ts_start(&head)..])
+        .ok_or_else(|| "UPSTREAM_DOWN: Không đọc được mốc thời gian của video".into())
+}
+
+/// Players place WebVTT cues on the stream's MPEG-TS clock, counting from 0 when a file names
+/// no anchor. VSMov's files count from the start of the video, whose first timestamp is about
+/// 1.4 s, so every line would show that much early: `X-TIMESTAMP-MAP` pins the file's 0 to the
+/// video's first timestamp. A file that already carries an anchor is left as it is.
+pub fn anchor_subtitles(vtt: &str, first_pts: u64) -> Result<String, String> {
+    let vtt = vtt.strip_prefix('\u{feff}').unwrap_or(vtt);
+    if !vtt.starts_with("WEBVTT") {
+        return Err("UPSTREAM_DOWN: Phụ đề không đúng định dạng WebVTT".into());
+    }
+    let (signature, rest) = vtt.split_once('\n').unwrap_or((vtt, ""));
+    let anchored = rest
+        .lines()
+        .take_while(|line| !line.trim().is_empty())
+        .any(|line| line.starts_with("X-TIMESTAMP-MAP="));
+    if anchored {
+        return Ok(vtt.to_string());
+    }
+    Ok(format!(
+        "{}\nX-TIMESTAMP-MAP=MPEGTS:{first_pts},LOCAL:00:00:00.000\n{rest}",
+        signature.trim_end_matches('\r')
+    ))
 }
 
 /// POST `body` to a `streamc.xyz` embed as its own player does, and read the JSON reply.
@@ -968,10 +1116,16 @@ fn build(kind: Kind, link: &str) -> Result<Built, String> {
             let (master, subtitles) = vsmov_embed(link)?;
             let referer = format!("{}/", origin_of(link).unwrap_or(link));
             let (base, media) = media_playlist(&master, Some(&referer))?;
+            let first_segment = media
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(|line| join_url(&base, line));
             let media = rewrite(&media, &base, |u| segment_url(u, &referer))?;
-            if subtitles.is_empty() {
+            let Some(first_segment) = first_segment.filter(|_| !subtitles.is_empty()) else {
                 return Ok(Built { master: None, media });
-            }
+            };
+            let first_pts = segment_first_pts(&first_segment, &referer)?;
             let seconds = total_seconds(&media).ceil() as u64;
             let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
             let default_index = subtitles.iter().position(|(code, _)| language_name(code).1 == "vi").unwrap_or(0);
@@ -980,7 +1134,7 @@ fn build(kind: Kind, link: &str) -> Result<Built, String> {
                 let default = if index == default_index { "YES" } else { "NO" };
                 text.push_str(&format!(
                     "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\",LANGUAGE=\"{language}\",DEFAULT={default},AUTOSELECT={default},URI=\"{}\"\n",
-                    subtitle_url(vtt, seconds)
+                    subtitle_url(vtt, seconds, first_pts)
                 ));
             }
             text.push_str("#EXT-X-STREAM-INF:BANDWIDTH=3500000,SUBTITLES=\"subs\"\n");
@@ -1053,16 +1207,32 @@ pub fn playlist(kind: &str, link: &str, sig: &str, media: bool) -> Result<String
     })
 }
 
-/// `/api/mc/subs.m3u8?u=&d=&sig=`: one WebVTT file as a subtitle playlist.
-pub fn subtitle_playlist(vtt: &str, seconds: &str, sig: &str) -> Result<String, String> {
-    if !signed(&["sub", vtt, seconds], sig) {
+/// `/api/mc/subs.m3u8?u=&d=&t=&sig=`: one subtitle file as a subtitle playlist; the file itself
+/// comes from the engine, anchored to the video's first timestamp `t`.
+pub fn subtitle_playlist(vtt: &str, seconds: &str, first_pts: &str, sig: &str) -> Result<String, String> {
+    if !signed(&["sub", vtt, seconds, first_pts], sig) {
         return Err("BAD_REQUEST: Chữ ký phụ đề không hợp lệ".into());
     }
     let seconds: u64 = seconds.parse().map_err(|_| "BAD_REQUEST: Thời lượng không hợp lệ")?;
+    let file = format!(
+        "/api/mc/subs.vtt?u={}&t={first_pts}&sig={}",
+        url_encode(vtt),
+        sign(&["vtt", vtt, first_pts])
+    );
     Ok(format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{seconds}\n#EXT-X-MEDIA-SEQUENCE:0\n\
-         #EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{seconds},\n{vtt}\n#EXT-X-ENDLIST\n"
+         #EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{seconds},\n{file}\n#EXT-X-ENDLIST\n"
     ))
+}
+
+/// `/api/mc/subs.vtt?u=&t=&sig=`: a subtitle file read from its host and anchored to `t`.
+pub fn subtitle_file(vtt: &str, first_pts: &str, sig: &str) -> Result<String, String> {
+    if !signed(&["vtt", vtt, first_pts], sig) {
+        return Err("BAD_REQUEST: Chữ ký phụ đề không hợp lệ".into());
+    }
+    let first_pts: u64 = first_pts.parse().map_err(|_| "BAD_REQUEST: Mốc thời gian không hợp lệ")?;
+    let referer = format!("{}/", origin_of(vtt).unwrap_or(vtt));
+    anchor_subtitles(&get_text(vtt, Some(&referer))?, first_pts)
 }
 
 /// Where the MPEG-TS stream starts in the head of a segment: 0 when it starts at once or is
@@ -1180,11 +1350,11 @@ mod tests {
         assert_eq!(items[0]["label"], "Tập 3 Vietsub");
         assert_eq!(
             items[0]["poster"],
-            "https://motchilln.me/wp-content/uploads/2026/12/tin-hieu-chet-choc-dau-vet-phan-2-43819-thumb.webp"
+            "https://cdn1.lvn123.site/mc-img/2026/12/tin-hieu-chet-choc-dau-vet-phan-2-43819-thumb.webp"
         );
         assert_eq!(
             items[0]["backdrop"],
-            "https://motchilln.me/wp-content/uploads/2026/12/tin-hieu-chet-choc-dau-vet-phan-2-43819-poster.webp"
+            "https://cdn1.lvn123.site/mc-img/2026/12/tin-hieu-chet-choc-dau-vet-phan-2-43819-poster.webp"
         );
         assert_eq!(items[1]["year"], 0);
         assert_eq!(items[1]["label"], "");
@@ -1235,7 +1405,7 @@ mod tests {
         assert_eq!(detail["directors"], json!(["Goo Sung-joon", "Kim Young-jo"]));
         assert_eq!(detail["list"], json!({ "slug": "phim-bo", "name": "Phim bộ" }));
         assert_eq!(detail["description"], "Sáu thế kỷ chiến tranh & loạn lạc.");
-        assert_eq!(detail["backdrop"], "https://motchilln.me/wp-content/uploads/2026/11/van-vu-vuong-42418-poster.webp");
+        assert_eq!(detail["backdrop"], "https://cdn1.lvn123.site/mc-img/2026/11/van-vu-vuong-42418-poster.webp");
         assert_eq!(watch.as_deref(), Some("https://motchilln.me/phim/van-vu-vuong/tap-1-sv-0"));
         assert!(parse_film("<html>404</html>", "x").unwrap_err().starts_with("NOT_FOUND:"));
     }
@@ -1335,6 +1505,59 @@ mod tests {
         assert_eq!(ts_start(&data), 633);
         assert_eq!(ts_start(&data[633..]), 0);
         assert_eq!(ts_start(&[1, 2, 3, 4]), 0);
+    }
+
+    /// A TS packet starting a PES packet with the given PTS on `pid`.
+    fn pes_packet(pid: u16, stream_id: u8, pts: u64) -> Vec<u8> {
+        let mut packet = vec![0xff_u8; TS_PACKET];
+        packet[..4].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10]);
+        let marker = |bits: u64, low: u8| (bits as u8) | low;
+        packet[4..18].copy_from_slice(&[
+            0, 0, 1, stream_id, 0, 0, 0x80, 0x80, 5,
+            marker(((pts >> 30) & 7) << 1, 0x21),
+            (pts >> 22) as u8,
+            marker(((pts >> 15) & 0x7f) << 1, 1),
+            (pts >> 7) as u8,
+            marker((pts & 0x7f) << 1, 1),
+        ]);
+        packet
+    }
+
+    #[test]
+    fn the_first_timestamp_is_the_earliest_stream_start() {
+        // As in a VSMov segment: a table, the video starting at 1.4393 s, the audio at 1.4 s.
+        let mut pat = vec![0xff_u8; TS_PACKET];
+        pat[..8].copy_from_slice(&[0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xb0, 0x0d]);
+        let data = [pat, pes_packet(256, 0xe0, 129_540), pes_packet(257, 0xc0, 126_000), pes_packet(256, 0xe0, 100)]
+            .concat();
+        // The second video PES (PTS 100) is not a stream start and is ignored.
+        assert_eq!(first_pts(&data), Some(126_000));
+        assert_eq!(first_pts(&data[..TS_PACKET]), None);
+        // Values above 2^32 survive: the PTS clock is 33 bits wide.
+        assert_eq!(first_pts(&pes_packet(256, 0xe0, (1 << 32) + 5)), Some((1 << 32) + 5));
+    }
+
+    #[test]
+    fn subtitles_are_anchored_to_the_video_start() {
+        let vtt = "\u{feff}WEBVTT\r\n\r\n00:41.708 --> 00:43.251\r\nBỘ PHIM TÁI HIỆN\r\n";
+        let anchored = anchor_subtitles(vtt, 126_000).unwrap();
+        assert!(anchored.starts_with("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n"));
+        assert!(anchored.ends_with("\r\n00:41.708 --> 00:43.251\r\nBỘ PHIM TÁI HIỆN\r\n"));
+        // A file that already names its anchor is kept as it is.
+        let own = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:01.000 --> 00:02.000\nA\n";
+        assert_eq!(anchor_subtitles(own, 126_000).unwrap(), own);
+        assert!(anchor_subtitles("1\n00:00:01,000 --> 00:00:02,000\nSRT\n", 0).is_err());
+    }
+
+    #[test]
+    fn only_upload_posters_are_relayed() {
+        assert!(valid_image_path("2026/11/van-vu-vuong-42418-thumb.webp"));
+        assert!(valid_image_path("2024/12/cropped-favicon2-32x32.PNG"));
+        assert!(!valid_image_path("2026/11/../../wp-config.php"));
+        assert!(!valid_image_path("2026/11/x.php"));
+        assert!(!valid_image_path("2026/11/sub/x.webp"));
+        assert!(!valid_image_path("26/11/x.webp"));
+        assert!(!valid_image_path("2026/11/.hidden.webp"));
     }
 
     #[test]
